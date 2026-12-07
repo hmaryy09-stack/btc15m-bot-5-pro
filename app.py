@@ -269,12 +269,9 @@ def make_signal(candles, indicators, doji_info):
 
 
 def fixed_signal(candles, indicators, doji_info):
-    bucket = int(time.time()) // WINDOW_SECONDS
-    with _signal_lock:
-        if _signal_state["bucket"] != bucket:
-            _signal_state["bucket"] = bucket
-            _signal_state["signal"] = make_signal(candles, indicators, doji_info)
-        return _signal_state["signal"]
+    # Recalcular en cada actualizaciÃ³n. Antes se congelaba la seÃ±al
+    # durante los 5 minutos completos, aunque los indicadores cambiaran.
+    return make_signal(candles, indicators, doji_info)
 
 
 # ==========================================================
@@ -282,9 +279,45 @@ def fixed_signal(candles, indicators, doji_info):
 # El slug se forma con el inicio de la ventana UTC de 5 minutos.
 # ==========================================================
 def get_polymarket_market():
+    """Obtiene el mercado BTC Up/Down de 5m y cotizaciones reales del libro."""
     now = int(time.time())
     window_start = (now // WINDOW_SECONDS) * WINDOW_SECONDS
     slug = f"btc-updown-5m-{window_start}"
+
+    def book_quote(token_id):
+        r = session.get(
+            f"{CLOB_URL}/book",
+            params={"token_id": token_id},
+            timeout=REQUEST_TIMEOUT,
+        )
+        r.raise_for_status()
+        book = r.json()
+        bids = [safe_float(x.get("price"), None) for x in book.get("bids", [])]
+        asks = [safe_float(x.get("price"), None) for x in book.get("asks", [])]
+        bids = [x for x in bids if x is not None and 0 <= x <= 1]
+        asks = [x for x in asks if x is not None and 0 <= x <= 1]
+        best_bid = max(bids) if bids else None
+        best_ask = min(asks) if asks else None
+
+        # No presentar precios cruzados como si fueran una cotizaciÃ³n vÃ¡lida.
+        if best_bid is not None and best_ask is not None and best_bid <= best_ask:
+            mark = (best_bid + best_ask) / 2
+            quote_status = "OK"
+        elif best_ask is not None and best_bid is None:
+            mark, quote_status = best_ask, "SOLO ASK"
+        elif best_bid is not None and best_ask is None:
+            mark, quote_status = best_bid, "SOLO BID"
+        elif best_bid is not None and best_ask is not None:
+            mark, quote_status = None, "SPREAD INCONSISTENTE"
+        else:
+            mark, quote_status = None, "SIN LIQUIDEZ"
+
+        return {
+            "bid": best_bid,
+            "ask": best_ask,
+            "mark": mark,
+            "quote_status": quote_status,
+        }
 
     try:
         response = session.get(
@@ -293,55 +326,60 @@ def get_polymarket_market():
         )
         response.raise_for_status()
         event = response.json()
-
         markets = event.get("markets", []) if isinstance(event, dict) else []
         if not markets:
             return {
-                "connected": False, "slug": slug, "question": "Mercado no encontrado",
-                "up": None, "down": None, "up_bid": None, "down_bid": None,
+                "connected": False, "slug": slug,
+                "question": "Mercado de 5 minutos no encontrado",
+                "up": None, "down": None,
+                "up_bid": None, "up_ask": None,
+                "down_bid": None, "down_ask": None,
                 "status": "NO DISPONIBLE",
-                "error": "Gamma no devolviÃ³ el mercado activo."
+                "error": "Gamma no devolviÃ³ el mercado de esta ventana.",
             }
 
         market = markets[0]
         outcomes = parse_json_list(market.get("outcomes"))
         token_ids = parse_json_list(market.get("clobTokenIds"))
-
-        # Polymarket suele ordenar los resultados como Up, Down.
-        up_index = next((i for i, x in enumerate(outcomes) if str(x).lower() == "up"), 0)
-        down_index = next((i for i, x in enumerate(outcomes) if str(x).lower() == "down"), 1)
+        normalized = [str(x).strip().lower() for x in outcomes]
+        try:
+            up_index = normalized.index("up")
+            down_index = normalized.index("down")
+        except ValueError:
+            raise RuntimeError(f"Resultados inesperados en el mercado: {outcomes}")
 
         if len(token_ids) <= max(up_index, down_index):
-            raise RuntimeError("El mercado no contiene los token IDs de Up/Down.")
+            raise RuntimeError("El mercado no contiene los token IDs de Up y Down.")
 
-        up_token = str(token_ids[up_index])
-        down_token = str(token_ids[down_index])
+        up_book = book_quote(str(token_ids[up_index]))
+        down_book = book_quote(str(token_ids[down_index]))
 
-        def clob_price(token_id, side):
-            r = session.get(
-                f"{CLOB_URL}/price",
-                params={"token_id": token_id, "side": side},
-                timeout=REQUEST_TIMEOUT,
-            )
-            r.raise_for_status()
-            return safe_float(r.json().get("price"), None)
+        active = bool(market.get("active")) and not bool(market.get("closed"))
+        quote_statuses = {up_book["quote_status"], down_book["quote_status"]}
+        if "SPREAD INCONSISTENTE" in quote_statuses:
+            status = "COTIZACIÃN INCONSISTENTE"
+        elif "SIN LIQUIDEZ" in quote_statuses:
+            status = "LIQUIDEZ INSUFICIENTE"
+        else:
+            status = "ABIERTO" if active else "NO ACTIVO"
 
-        # BUY representa el mejor precio de compra (ask) de cada outcome.
-        # SELL representa el mejor precio de venta (bid).
-        up_ask = clob_price(up_token, "BUY")
-        down_ask = clob_price(down_token, "BUY")
-        up_bid = clob_price(up_token, "SELL")
-        down_bid = clob_price(down_token, "SELL")
+        def cents(value):
+            return round(value * 100, 2) if value is not None else None
 
         return {
             "connected": True,
             "slug": slug,
             "question": market.get("question") or event.get("title") or "Bitcoin Up or Down - 5m",
-            "up": round(up_ask * 100, 2) if up_ask is not None else None,
-            "down": round(down_ask * 100, 2) if down_ask is not None else None,
-            "up_bid": round(up_bid * 100, 2) if up_bid is not None else None,
-            "down_bid": round(down_bid * 100, 2) if down_bid is not None else None,
-            "status": market.get("active") and "ABIERTO" or "NO ACTIVO",
+            # Precio de referencia = punto medio bid/ask cuando existe un spread vÃ¡lido.
+            "up": cents(up_book["mark"]),
+            "down": cents(down_book["mark"]),
+            "up_bid": cents(up_book["bid"]),
+            "up_ask": cents(up_book["ask"]),
+            "down_bid": cents(down_book["bid"]),
+            "down_ask": cents(down_book["ask"]),
+            "up_quote_status": up_book["quote_status"],
+            "down_quote_status": down_book["quote_status"],
+            "status": status,
             "end_date": market.get("endDate"),
             "error": None,
         }
@@ -349,9 +387,12 @@ def get_polymarket_market():
     except Exception as exc:
         print("ERROR POLYMARKET:", repr(exc))
         return {
-            "connected": False, "slug": slug, "question": "No se pudo consultar el mercado",
-            "up": None, "down": None, "up_bid": None, "down_bid": None,
-            "status": "ERROR", "error": str(exc)
+            "connected": False, "slug": slug,
+            "question": "No se pudo consultar el mercado",
+            "up": None, "down": None,
+            "up_bid": None, "up_ask": None,
+            "down_bid": None, "down_ask": None,
+            "status": "ERROR", "error": str(exc),
         }
 
 
@@ -396,12 +437,21 @@ def build_dashboard():
         strength = round(min(abs(e5[-1] - e21[-1]) / e21[-1] * 2000, 100), 1)
 
     recent = closed[-60:]
-    lows = sorted(c["low"] for c in recent)
-    highs = sorted(c["high"] for c in recent)
+    current_price = candles[-1]["close"]
+    # Niveles cercanos al precio actual, ordenados correctamente:
+    # R1/R2 por encima y S1/S2 por debajo.
+    lows = sorted({round(c["low"], 2) for c in recent if c["low"] < current_price})
+    highs = sorted({round(c["high"], 2) for c in recent if c["high"] > current_price})
+    supports = sorted(lows, reverse=True)
+    resistances = sorted(highs)
+    support1 = supports[0] if supports else None
+    support2 = supports[1] if len(supports) > 1 else support1
+    resistance1 = resistances[0] if resistances else None
+    resistance2 = resistances[1] if len(resistances) > 1 else resistance1
+
     ranges = [c["high"] - c["low"] for c in closed[-15:]]
     avg_range = sum(ranges) / len(ranges) if ranges else 0
-    direction = 1 if indicator_data["momentum"] >= 0 else -1
-    current_price = candles[-1]["close"]
+    direction = 1 if signal["direction"] == "SUBE" else -1 if signal["direction"] == "BAJA" else (1 if indicator_data["momentum"] >= 0 else -1)
     chart_candles = candles[-100:]
 
     def line(series):
@@ -422,10 +472,10 @@ def build_dashboard():
         "doji": doji_info,
         "pattern": {"name": pattern_name, "direction": pattern_direction},
         "levels": {
-            "support1": round(lows[0], 2),
-            "support2": round(lows[min(3, len(lows)-1)], 2),
-            "resistance1": round(highs[-1], 2),
-            "resistance2": round(highs[max(0, len(highs)-4)], 2),
+            "support1": support1,
+            "support2": support2,
+            "resistance1": resistance1,
+            "resistance2": resistance2,
         },
         "projections": {
             "conservative": round(current_price + direction * avg_range * 0.5, 2),
@@ -451,14 +501,14 @@ HTML = r"""
 <!doctype html>
 <html lang="es">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#050812">
 <title>Polymarket BTC 5 Min Bot PRO</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
 <style>
 :root{--bg:#050812;--panel:#0d1729;--panel2:#14223a;--line:#263c5c;--text:#f4f7ff;--muted:#91a7c6;--green:#00efa0;--red:#ff526b;--yellow:#ffd34e;--blue:#28baff;--purple:#a65cff}
-*{box-sizing:border-box}body{margin:0;padding:12px;background:radial-gradient(ellipse at top,#101b35 0,#050812 55%);color:var(--text);font-family:Arial,Helvetica,sans-serif}
+*{box-sizing:border-box}html,body{width:100%;max-width:100%;overflow-x:hidden}body{margin:0;padding:12px;background:radial-gradient(ellipse at top,#101b35 0,#050812 55%);color:var(--text);font-family:Arial,Helvetica,sans-serif}
 .container{max-width:1500px;margin:auto}.panel{background:linear-gradient(145deg,rgba(18,30,52,.98),rgba(8,15,28,.98));border:1px solid var(--line);border-radius:17px;padding:15px;margin-bottom:12px;box-shadow:0 5px 22px #0007,inset 0 1px #ffffff08;min-width:0}
 .header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.brand{font-size:clamp(20px,3vw,30px);font-weight:900;color:var(--blue);letter-spacing:.3px}.subtitle{color:var(--muted);font-size:13px;margin-top:5px}.live{color:var(--green);font-weight:800;border:1px solid #00efa077;border-radius:30px;padding:8px 12px;white-space:nowrap}
 .topgrid{display:grid;grid-template-columns:1fr 1.25fr .8fr;gap:12px}.main-grid{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(260px,.8fr);gap:12px}.panel-title{font-weight:900;font-size:17px;margin-bottom:12px;letter-spacing:.2px}.muted{color:var(--muted)}.big-price{font-size:clamp(25px,4vw,36px);font-weight:900;margin-top:7px}.up{color:var(--green)}.down{color:var(--red)}.wait{color:var(--yellow)}
@@ -478,7 +528,7 @@ HTML = r"""
 
 <section class="topgrid">
  <div class="panel"><div class="panel-title">â¿ BTC/USD</div><div class="big-price" id="price">--</div><div id="price-change" class="muted">Precio de Kraken</div></div>
- <div class="panel market-card"><div class="panel-title">â MERCADO POLYMARKET (5 MIN)</div><div class="muted" id="pm-question">Buscando mercado activo...</div><div class="outcomes" style="margin-top:10px"><div class="outcome yes">â² UP / SUBE<strong id="pm-up">--</strong><small id="pm-upbid">Bid: --</small></div><div class="outcome no">â¼ DOWN / BAJA<strong id="pm-down">--</strong><small id="pm-downbid">Bid: --</small></div></div><div class="connection" id="pm-connection">Conectando a Polymarket...</div></div>
+ <div class="panel market-card"><div class="panel-title">â MERCADO POLYMARKET (5 MIN)</div><div class="muted" id="pm-question">Buscando mercado activo...</div><div class="outcomes" style="margin-top:10px"><div class="outcome yes">â² UP / SUBE<strong id="pm-up">--</strong><small id="pm-upbid">Bid: -- â¢ Ask: --</small></div><div class="outcome no">â¼ DOWN / BAJA<strong id="pm-down">--</strong><small id="pm-downbid">Bid: -- â¢ Ask: --</small></div></div><div class="connection" id="pm-connection">Conectando a Polymarket...</div></div>
  <div class="panel"><div class="panel-title">â· PRÃXIMA VELA (5 MIN)</div><div class="countdown" id="remaining">--:--</div><div class="bar"><span id="timerbar"></span></div><div class="subtitle" id="marketstatus">Ventana de 5 minutos</div></div>
 </section>
 
@@ -546,7 +596,7 @@ async function refresh(){
   candleSeries.setData(d.candles.map(c=>({time:c.time,open:c.open,high:c.high,low:c.low,close:c.close})));
   ema5Series.setData(lineData(d.candles,d.ema5_series));ema13Series.setData(lineData(d.candles,d.ema13_series));ema21Series.setData(lineData(d.candles,d.ema21_series));
   if(!window.chartLoaded){chart.timeScale().fitContent();window.chartLoaded=true;}
-  if(pm&&pm.connected){set("pm-connection","â CONECTADO A POLYMARKET");set("pm-question",pm.question);set("pm-up",pm.up===null?"--":pm.up.toFixed(1)+"Â¢");set("pm-down",pm.down===null?"--":pm.down.toFixed(1)+"Â¢");set("pm-upbid","Bid: "+(pm.up_bid===null?"--":pm.up_bid.toFixed(1)+"Â¢"));set("pm-downbid","Bid: "+(pm.down_bid===null?"--":pm.down_bid.toFixed(1)+"Â¢"));set("marketstatus",pm.status+" â¢ "+pm.slug);el("pm-connection").style.color="var(--green)";}
+  if(pm&&pm.connected){set("pm-connection","â CONECTADO A POLYMARKET");set("pm-question",pm.question);set("pm-up",pm.up===null?"SIN COTIZACIÃN":pm.up.toFixed(1)+"Â¢");set("pm-down",pm.down===null?"SIN COTIZACIÃN":pm.down.toFixed(1)+"Â¢");set("pm-upbid","Bid: "+(pm.up_bid===null?"--":pm.up_bid.toFixed(1)+"Â¢")+" â¢ Ask: "+(pm.up_ask===null?"--":pm.up_ask.toFixed(1)+"Â¢"));set("pm-downbid","Bid: "+(pm.down_bid===null?"--":pm.down_bid.toFixed(1)+"Â¢")+" â¢ Ask: "+(pm.down_ask===null?"--":pm.down_ask.toFixed(1)+"Â¢"));set("marketstatus",pm.status+" â¢ "+pm.slug);el("pm-connection").style.color="var(--green)";}
   else{set("pm-connection","â POLYMARKET NO DISPONIBLE: "+((pm&&pm.error)||"sin datos"));set("pm-question",(pm&&pm.question)||"Mercado no encontrado");set("pm-up","--");set("pm-down","--");set("pm-upbid","Bid: --");set("pm-downbid","Bid: --");set("marketstatus","Reintentando conexiÃ³n...");el("pm-connection").style.color="var(--red)";}
   set("updated","Ãltima actualizaciÃ³n: "+d.updated);
  }catch(err){console.error(err);set("connection","â ERROR: "+err.message);}
@@ -565,6 +615,8 @@ refresh();setInterval(refresh,10000);
 def set_utf8_charset(response):
     if response.mimetype == "text/html":
         response.headers["Content-Type"] = "text/html; charset=utf-8"
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 
