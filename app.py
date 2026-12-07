@@ -451,255 +451,107 @@ HTML = r"""
 <!doctype html>
 <html lang="es">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Polymarket BTC 5M Signal Bot</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050812">
+<title>Polymarket BTC 5 Min Bot PRO</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
 <style>
-*{box-sizing:border-box}
-body{margin:0;padding:10px;background:#050a12;color:#f4f7fb;font-family:Arial,sans-serif}
-.container{max-width:1450px;margin:auto}
-.panel{background:#101b2c;border:1px solid #29415d;border-radius:13px;padding:15px;margin-bottom:11px}
-.header{font-size:22px;font-weight:bold;color:#45b5ff}
-.sub{color:#00e6a0;font-size:13px;margin-top:8px}
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}
-.metric{background:#17253a;border:1px solid #263b55;border-radius:10px;padding:13px;min-width:0}
-.label{color:#91a9c7;font-size:13px}
-.metric strong{display:block;font-size:18px;margin-top:8px;overflow-wrap:anywhere}
-.title{font-size:17px;font-weight:bold;margin-bottom:12px}
-.signal{text-align:center;font-size:34px;font-weight:bold;margin:14px}
-.up,.bull{color:#00efa0}.down,.bear{color:#ff526b}.wait,.neutral{color:#ffd34e}
-.row{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #26364c;overflow-wrap:anywhere}
-#chart{height:330px;width:100%}
-.statusbox{border:1px solid currentColor;border-radius:9px;padding:12px;margin-top:10px;font-weight:bold}
-.conclusion{color:#00efa0;border-color:#00efa0;box-shadow:0 0 10px #00a96b}
-.outcomes{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}
-.outcome{padding:14px;border-radius:10px;text-align:center;font-size:20px;font-weight:bold}
-.yes{background:#063b2b;border:1px solid #00efa0;color:#00efa0}
-.no{background:#421522;border:1px solid #ff526b;color:#ff526b}
-.footer{text-align:center;color:#8499b6;font-size:12px;padding:15px}
-@media(max-width:800px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}#chart{height:290px}}
+:root{--bg:#050812;--panel:#0d1729;--panel2:#14223a;--line:#263c5c;--text:#f4f7ff;--muted:#91a7c6;--green:#00efa0;--red:#ff526b;--yellow:#ffd34e;--blue:#28baff;--purple:#a65cff}
+*{box-sizing:border-box}body{margin:0;padding:12px;background:radial-gradient(ellipse at top,#101b35 0,#050812 55%);color:var(--text);font-family:Arial,Helvetica,sans-serif}
+.container{max-width:1500px;margin:auto}.panel{background:linear-gradient(145deg,rgba(18,30,52,.98),rgba(8,15,28,.98));border:1px solid var(--line);border-radius:17px;padding:15px;margin-bottom:12px;box-shadow:0 5px 22px #0007,inset 0 1px #ffffff08;min-width:0}
+.header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.brand{font-size:clamp(20px,3vw,30px);font-weight:900;color:var(--blue);letter-spacing:.3px}.subtitle{color:var(--muted);font-size:13px;margin-top:5px}.live{color:var(--green);font-weight:800;border:1px solid #00efa077;border-radius:30px;padding:8px 12px;white-space:nowrap}
+.topgrid{display:grid;grid-template-columns:1fr 1.25fr .8fr;gap:12px}.main-grid{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(260px,.8fr);gap:12px}.panel-title{font-weight:900;font-size:17px;margin-bottom:12px;letter-spacing:.2px}.muted{color:var(--muted)}.big-price{font-size:clamp(25px,4vw,36px);font-weight:900;margin-top:7px}.up{color:var(--green)}.down{color:var(--red)}.wait{color:var(--yellow)}
+.outcomes{display:grid;grid-template-columns:1fr 1fr;gap:9px}.outcome{border-radius:13px;padding:13px 8px;text-align:center;font-weight:900;font-size:clamp(17px,2vw,23px)}.yes{background:linear-gradient(145deg,#073c2d,#071c1a);border:1px solid var(--green);color:var(--green);box-shadow:0 0 15px #00efa022}.no{background:linear-gradient(145deg,#451624,#21101a);border:1px solid var(--red);color:var(--red);box-shadow:0 0 15px #ff526b22}.outcome small{display:block;font-size:12px;margin-top:5px;color:#e5eaf5}
+.countdown{text-align:center;font-size:clamp(28px,4vw,38px);font-weight:900;margin:8px 0}.bar{height:10px;background:#28344c;border-radius:20px;overflow:hidden}.bar span{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--purple),#e13cff);border-radius:20px;transition:width .4s}
+#chart{height:340px;width:100%}.chart-legend{font-size:12px;color:var(--muted);margin:0 0 8px}.side-stack{display:grid;gap:12px;align-content:start}.signal-card{text-align:center}.signal-word{font-size:clamp(38px,5vw,56px);font-weight:1000;margin:8px 0}.prob{font-size:18px;font-weight:900;border:1px solid currentColor;border-radius:30px;padding:8px}.strength-value{font-size:24px;font-weight:900}.meter{display:flex;gap:5px;margin-top:9px}.meter i{height:12px;flex:1;background:#26364d;border-radius:5px}.meter i.active{background:var(--green);box-shadow:0 0 8px #00efa055}.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}.metric{background:var(--panel2);border:1px solid #2b4263;border-radius:12px;padding:12px;min-width:0}.metric span{display:block;color:var(--muted);font-size:12px}.metric strong{display:block;font-size:clamp(16px,2vw,21px);margin-top:7px;overflow-wrap:anywhere}.mini-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.tf{border-radius:12px;padding:12px;text-align:center;background:#14223a;border:1px solid #2b4263}.tf strong{display:block;font-size:20px;margin-top:6px}.row{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #2a3a53}.row:last-child{border-bottom:0}.row b{text-align:right;overflow-wrap:anywhere}.statusbox{border:1px solid var(--yellow);border-radius:12px;padding:12px;color:var(--yellow);background:#342b0c33}.conclusion{border-color:var(--green);box-shadow:0 0 16px #00efa033}.final{display:flex;justify-content:center;align-items:center;gap:12px;flex-wrap:wrap;text-align:center;font-size:clamp(19px,3vw,28px);font-weight:900}.final-badge{padding:8px 22px;border-radius:12px;border:1px solid currentColor;font-size:clamp(23px,4vw,36px)}.footer{text-align:center;color:var(--muted);font-size:12px;line-height:1.7;padding:15px}.connection{font-size:12px;color:var(--green);margin-top:6px;overflow-wrap:anywhere}
+@media(max-width:900px){.topgrid{grid-template-columns:1fr 1fr}.topgrid .market-card{grid-column:1/-1;grid-row:2}.main-grid{grid-template-columns:1fr}.side-stack{grid-template-columns:1fr 1fr}.side-stack .signal-card{grid-column:1/-1}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){body{padding:7px}.panel{padding:12px;border-radius:14px}.topgrid{grid-template-columns:1fr 1fr;gap:8px}.topgrid .market-card{grid-column:1/-1;grid-row:auto}.side-stack{grid-template-columns:1fr 1fr}.side-stack .signal-card{grid-column:1/-1}#chart{height:285px}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mini-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.panel-title{font-size:15px}.row{font-size:14px}}
 </style>
 </head>
 <body>
 <main class="container">
-<section class="panel">
-<div class="header">â¿ POLYMARKET BTC 5 MIN BOT</div>
-<div class="sub" id="connection">â CONECTANDO A KRAKEN...</div>
+<section class="panel header">
+ <div><div class="brand">â POLYMARKET BTC 5 MIN BOT PRO</div><div class="subtitle">AnÃ¡lisis tÃ©cnico en tiempo real â¢ Mercado Polymarket UP / DOWN (5 min)</div></div>
+ <div><div class="live">â EN VIVO</div><div class="connection" id="connection">Conectando a Kraken...</div></div>
 </section>
 
-<section class="grid">
-<div class="panel">
-<div class="title">SEÃAL ACTUAL (5 MIN)</div>
-<div class="label">DirecciÃ³n del mercado</div>
-<div id="direction" class="signal wait">ESPERAR</div>
-<div id="probability" class="signal">50%</div>
-<div class="row"><span>Precio BTC/USD</span><b id="price">--</b></div>
-<div class="row"><span>Fuerza tÃ©cnica</span><b id="strength">--</b></div>
-<div class="row"><span>Tiempo restante</span><b id="remaining">--</b></div>
-<p id="reason">Analizando...</p>
-</div>
-
-<div class="panel">
-<div class="title">BTC/USD â VELAS DE 5 MINUTOS</div>
-<div id="chart"></div>
-</div>
-
-<div class="panel">
-<div class="title">ANÃLISIS DE DOJI</div>
-<div id="doji-status" class="wait">ANALIZANDO</div>
-<div id="doji-box" class="statusbox neutral">Esperando patrÃ³n...</div>
-<div class="title" style="margin-top:18px">PATRÃN DE VELA</div>
-<b id="pattern">--</b>
-</div>
+<section class="topgrid">
+ <div class="panel"><div class="panel-title">â¿ BTC/USD</div><div class="big-price" id="price">--</div><div id="price-change" class="muted">Precio de Kraken</div></div>
+ <div class="panel market-card"><div class="panel-title">â MERCADO POLYMARKET (5 MIN)</div><div class="muted" id="pm-question">Buscando mercado activo...</div><div class="outcomes" style="margin-top:10px"><div class="outcome yes">â² UP / SUBE<strong id="pm-up">--</strong><small id="pm-upbid">Bid: --</small></div><div class="outcome no">â¼ DOWN / BAJA<strong id="pm-down">--</strong><small id="pm-downbid">Bid: --</small></div></div><div class="connection" id="pm-connection">Conectando a Polymarket...</div></div>
+ <div class="panel"><div class="panel-title">â· PRÃXIMA VELA (5 MIN)</div><div class="countdown" id="remaining">--:--</div><div class="bar"><span id="timerbar"></span></div><div class="subtitle" id="marketstatus">Ventana de 5 minutos</div></div>
 </section>
 
-<section class="panel">
-<div class="title">INDICADORES TÃCNICOS</div>
-<div class="metrics">
-<div class="metric"><span class="label">EMA 5</span><strong id="ema5">--</strong></div>
-<div class="metric"><span class="label">EMA 13</span><strong id="ema13">--</strong></div>
-<div class="metric"><span class="label">EMA 21</span><strong id="ema21">--</strong></div>
-<div class="metric"><span class="label">RSI (14)</span><strong id="rsi">--</strong></div>
-<div class="metric"><span class="label">MACD</span><strong id="macd">--</strong></div>
-<div class="metric"><span class="label">MOMENTUM</span><strong id="momentum">--</strong></div>
-<div class="metric"><span class="label">VOLUMEN</span><strong id="volume">--</strong></div>
-<div class="metric"><span class="label">FUERZA</span><strong id="strength2">--</strong></div>
-</div>
+<section class="main-grid">
+ <div class="panel"><div class="panel-title">BTC/USD â VELAS DE 5 MINUTOS</div><div class="chart-legend">ââ EMA 5 <span style="color:#ffc857">ââ EMA 13</span> <span style="color:#ff526b">ââ EMA 21</span></div><div id="chart"></div></div>
+ <div class="side-stack">
+  <div class="panel signal-card"><div class="panel-title">SEÃAL ACTUAL (5 MIN)</div><div id="direction" class="signal-word wait">ESPERAR</div><div id="probability" class="prob wait">Puntaje: 50%</div><div class="connection" id="reason">Analizando indicadores...</div></div>
+  <div class="panel"><div class="panel-title">FUERZA TÃCNICA</div><div class="strength-value" id="strength">--</div><div class="meter" id="strength-meter"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+  <div class="panel"><div class="panel-title">TENDENCIA GENERAL</div><strong id="trend-general" class="wait">--</strong></div>
+  <div class="panel"><div class="panel-title">PATRÃN DE VELA</div><strong id="pattern">--</strong><div class="subtitle" id="pattern-direction">--</div></div>
+ </div>
 </section>
 
-<section class="panel">
-<div class="title">MERCADO POLYMARKET BTC UP / DOWN â 5M</div>
-<div id="pm-connection" class="sub">â CONECTANDO A POLYMARKET...</div>
-<p id="pm-question">Buscando mercado actual...</p>
-<div class="outcomes">
-<div class="outcome yes">â² UP / SUBE<br><span id="pm-up">--</span></div>
-<div class="outcome no">â¼ DOWN / BAJA<br><span id="pm-down">--</span></div>
-</div>
-<div class="row"><span>UP BID</span><b id="pm-upbid">--</b></div>
-<div class="row"><span>DOWN BID</span><b id="pm-downbid">--</b></div>
-<div class="row"><span>Slug del mercado</span><b id="pm-slug">--</b></div>
-<div class="row"><span>Estado</span><b id="pm-status">--</b></div>
+<section class="panel"><div class="metric-grid">
+ <div class="metric"><span>RSI (14)</span><strong id="rsi">--</strong></div><div class="metric"><span>MACD</span><strong id="macd">--</strong></div><div class="metric"><span>MOMENTUM</span><strong id="momentum">--</strong></div><div class="metric"><span>VOLUMEN</span><strong id="volume">--</strong></div>
+ <div class="metric"><span>EMA 5</span><strong id="ema5">--</strong></div><div class="metric"><span>EMA 13</span><strong id="ema13">--</strong></div><div class="metric"><span>EMA 21</span><strong id="ema21">--</strong></div><div class="metric"><span>FUERZA</span><strong id="strength2">--</strong></div>
+</div></section>
+
+<section class="main-grid">
+ <div class="panel"><div class="panel-title">ANÃLISIS MULTI-TIEMPO</div><div class="mini-grid"><div class="tf"><span class="muted">1 MIN</span><strong id="tf1">--</strong></div><div class="tf"><span class="muted">5 MIN</span><strong id="tf5">--</strong></div><div class="tf"><span class="muted">15 MIN</span><strong id="tf15">--</strong></div></div><div class="panel-title" style="margin-top:18px">ANÃLISIS DE DOJI</div><div id="doji-status" class="wait">--</div><div id="doji-box" class="statusbox" style="margin-top:8px">Esperando patrÃ³n...</div></div>
+ <div class="panel"><div class="panel-title">SOPORTES Y RESISTENCIAS</div><div class="row"><span>Resistencia 2</span><b id="resistance2">--</b></div><div class="row"><span>Resistencia 1</span><b id="resistance1">--</b></div><div class="row"><span>Soporte 1</span><b id="support1">--</b></div><div class="row"><span>Soporte 2</span><b id="support2">--</b></div></div>
 </section>
 
-<section class="panel">
-<div class="title">PROYECCIÃN TÃCNICA (NO GARANTIZADA)</div>
-<div class="metrics">
-<div class="metric"><span class="label">CONSERVADORA</span><strong id="conservative">--</strong></div>
-<div class="metric"><span class="label">PROMEDIO</span><strong id="average">--</strong></div>
-<div class="metric"><span class="label">AMPLIA</span><strong id="optimistic">--</strong></div>
-<div class="metric"><span class="label">PRECIO ACTUAL</span><strong id="estimated">--</strong></div>
-</div>
+<section class="main-grid">
+ <div class="panel"><div class="panel-title">PROYECCIÃN TÃCNICA (NO GARANTIZADA)</div><div class="metric-grid"><div class="metric"><span>Conservadora</span><strong id="conservative">--</strong></div><div class="metric"><span>Promedio</span><strong id="average">--</strong></div><div class="metric"><span>Amplia</span><strong id="optimistic">--</strong></div><div class="metric"><span>Precio actual</span><strong id="estimated">--</strong></div></div></div>
+ <div class="panel"><div class="panel-title">OHLC â VELA EN FORMACIÃN</div><div class="metric-grid"><div class="metric"><span>OPEN</span><strong id="open">--</strong></div><div class="metric"><span>HIGH</span><strong id="high">--</strong></div><div class="metric"><span>LOW</span><strong id="low">--</strong></div><div class="metric"><span>CLOSE</span><strong id="close">--</strong></div></div></div>
 </section>
 
-<section class="panel">
-<div class="title">OHLC â VELA EN FORMACIÃN (5M)</div>
-<div class="metrics">
-<div class="metric"><span class="label">OPEN</span><strong id="open">--</strong></div>
-<div class="metric"><span class="label">HIGH</span><strong id="high">--</strong></div>
-<div class="metric"><span class="label">LOW</span><strong id="low">--</strong></div>
-<div class="metric"><span class="label">CLOSE</span><strong id="close">--</strong></div>
-</div>
-</section>
-
-<section class="panel">
-<div class="title">ANÃLISIS MULTI-TIEMPO</div>
-<div class="metrics">
-<div class="metric"><span class="label">1 MINUTO</span><strong id="tf1">--</strong></div>
-<div class="metric"><span class="label">5 MINUTOS</span><strong id="tf5">--</strong></div>
-<div class="metric"><span class="label">15 MINUTOS</span><strong id="tf15">--</strong></div>
-</div>
-</section>
-
-<section class="panel">
-<div class="title">SOPORTES Y RESISTENCIAS</div>
-<div class="row"><span>Resistencia 2</span><b id="resistance2">--</b></div>
-<div class="row"><span>Resistencia 1</span><b id="resistance1">--</b></div>
-<div class="row"><span>Soporte 1</span><b id="support1">--</b></div>
-<div class="row"><span>Soporte 2</span><b id="support2">--</b></div>
-</section>
-
-<section class="panel conclusion">
-<div class="title">CONCLUSIÃN DEL ANÃLISIS</div>
-<b id="conclusion">Analizando...</b>
-</section>
-
-<section class="panel" style="text-align:center;font-size:20px;font-weight:bold">
-SEÃAL FINAL (5M): <span id="finaldirection" class="wait">ESPERAR</span>
-â <span id="finalprob">50%</span>
-</section>
-
-<div class="footer">
-DATOS DE KRAKEN + MERCADO EN VIVO DE POLYMARKET<br>
-SOLO SEÃALES â¢ SIN COMPRAS NI VENTAS AUTOMÃTICAS<br>
-El porcentaje de seÃ±al es un puntaje heurÃ­stico, no una probabilidad estadÃ­stica validada.
-Los precios UP/DOWN son cotizaciones del mercado, no una predicciÃ³n garantizada.<br>
-<span id="updated"></span>
-</div>
+<section class="panel conclusion"><div class="panel-title">CONCLUSIÃN DEL ANÃLISIS</div><strong id="conclusion">Analizando...</strong></section>
+<section class="panel final">ð¯ SEÃAL FINAL (5 MIN): <span id="finaldirection" class="final-badge wait">ESPERAR</span><span> Puntaje: <b id="finalprob">50%</b></span></section>
+<footer class="footer"><span id="connection-footer">Kraken y Polymarket</span><br>SOLO SEÃALES â¢ SIN COMPRAS NI VENTAS AUTOMÃTICAS<br>El porcentaje de seÃ±al es un puntaje tÃ©cnico heurÃ­stico, no una probabilidad estadÃ­stica validada. Los precios UP/DOWN son cotizaciones del mercado y pueden cambiar rÃ¡pidamente.<br><span id="updated"></span></footer>
 </main>
-
 <script>
-const el = id => document.getElementById(id);
-const money = value => value === null || value === undefined ? "--" :
-    "$" + Number(value).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-const set = (id,value) => { if(el(id)) el(id).textContent =
-    value === null || value === undefined ? "--" : value; };
-const cls = d => (d==="SUBE"||d==="ALCISTA") ? "up" :
-    (d==="BAJA"||d==="BAJISTA") ? "down" : "wait";
-
-const chart = LightweightCharts.createChart(el("chart"),{
-    width:el("chart").clientWidth,height:330,
-    layout:{background:{color:"#101b2c"},textColor:"#a9bfd9"},
-    grid:{vertLines:{color:"#26384f"},horzLines:{color:"#26384f"}},
-    timeScale:{timeVisible:true}
-});
-const candlesSeries = chart.addCandlestickSeries({
-    upColor:"#00e69a",downColor:"#ff526b",
-    borderUpColor:"#00e69a",borderDownColor:"#ff526b",
-    wickUpColor:"#00e69a",wickDownColor:"#ff526b"
-});
-const l5=chart.addLineSeries({color:"#00e69a",lineWidth:1});
-const l13=chart.addLineSeries({color:"#ffc857",lineWidth:1});
-const l21=chart.addLineSeries({color:"#ff526b",lineWidth:1});
+const el=id=>document.getElementById(id);
+const set=(id,v)=>{if(el(id))el(id).textContent=(v===null||v===undefined)?"--":v;};
+const money=v=>(v===null||v===undefined)?"--":"$"+Number(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const tone=d=>(d==="SUBE"||d==="ALCISTA")?"up":(d==="BAJA"||d==="BAJISTA")?"down":"wait";
+const chart=LightweightCharts.createChart(el("chart"),{width:el("chart").clientWidth,height:340,layout:{background:{color:"#0d1729"},textColor:"#91a7c6"},grid:{vertLines:{color:"#1e304b"},horzLines:{color:"#1e304b"}},timeScale:{timeVisible:true,secondsVisible:false},rightPriceScale:{borderColor:"#263c5c"}});
+const candleSeries=chart.addCandlestickSeries({upColor:"#00efa0",downColor:"#ff526b",borderUpColor:"#00efa0",borderDownColor:"#ff526b",wickUpColor:"#00efa0",wickDownColor:"#ff526b"});
+const ema5Series=chart.addLineSeries({color:"#28baff",lineWidth:2});
+const ema13Series=chart.addLineSeries({color:"#ffc857",lineWidth:2});
+const ema21Series=chart.addLineSeries({color:"#ff526b",lineWidth:2});
 window.addEventListener("resize",()=>chart.applyOptions({width:el("chart").clientWidth}));
-
-function lineData(candles,values){
-    return candles.map((c,i)=>values[i]===null||values[i]===undefined?null:
-        {time:c.time,value:values[i]}).filter(Boolean);
-}
-
+function lineData(candles,values){return candles.map((c,i)=>(values[i]===null||values[i]===undefined)?null:{time:c.time,value:values[i]}).filter(Boolean);}
+function setTrend(id,value){set(id,value);el(id).className=tone(value);}
 async function refresh(){
-    try{
-        const response=await fetch("/api/data",{cache:"no-store"});
-        if(!response.ok) throw Error("HTTP "+response.status);
-        const data=await response.json();
-        if(data.error) throw Error(data.error);
-        const s=data.signal,ind=data.indicators,pm=data.polymarket;
-
-        set("connection","â CONECTADO A KRAKEN");
-        el("connection").style.color="#00e6a0";
-        set("direction",s.direction);el("direction").className="signal "+cls(s.direction);
-        set("probability",s.probability+"%");
-        set("price",money(data.price));set("strength",data.strength+"%");
-        set("strength2",data.strength+"%");set("remaining",data.remaining);
-        set("reason",s.reason);
-
-        ["ema5","ema13","ema21"].forEach(k=>set(k,money(ind[k])));
-        set("rsi",ind.rsi);set("macd",ind.macd);
-        set("momentum",ind.momentum+"%");set("volume",ind.volume);
-
-        set("doji-status",data.doji.status);
-        el("doji-status").className=cls(data.doji.direction);
-        set("doji-box",data.doji.description);
-        el("doji-box").className="statusbox "+
-            (data.doji.direction==="ALCISTA"?"bull":
-             data.doji.direction==="BAJISTA"?"bear":"neutral");
-        set("pattern",data.pattern.name);
-
-        ["conservative","average","optimistic"].forEach(k=>set(k,money(data.projections[k])));
-        set("estimated",money(data.price));
-        ["open","high","low","close"].forEach(k=>set(k,money(data.ohlc[k])));
-        set("tf1",data.timeframes["1M"]);set("tf5",data.timeframes["5M"]);
-        set("tf15",data.timeframes["15M"]);
-        ["support1","support2","resistance1","resistance2"].forEach(k=>set(k,money(data.levels[k])));
-        set("conclusion",s.reason);
-        set("finaldirection",s.direction);el("finaldirection").className=cls(s.direction);
-        set("finalprob",s.probability+"%");
-
-        candlesSeries.setData(data.candles.map(c=>({
-            time:c.time,open:c.open,high:c.high,low:c.low,close:c.close
-        })));
-        l5.setData(lineData(data.candles,data.ema5_series));
-        l13.setData(lineData(data.candles,data.ema13_series));
-        l21.setData(lineData(data.candles,data.ema21_series));
-        chart.timeScale().fitContent();
-
-        if(pm && pm.connected){
-            set("pm-connection","â CONECTADO A POLYMARKET");
-            el("pm-connection").style.color="#00e6a0";
-            set("pm-question",pm.question);
-            set("pm-up",pm.up===null?"--":pm.up+"Â¢ / "+pm.up+"%");
-            set("pm-down",pm.down===null?"--":pm.down+"Â¢ / "+pm.down+"%");
-            set("pm-upbid",pm.up_bid===null?"--":pm.up_bid+"Â¢");
-            set("pm-downbid",pm.down_bid===null?"--":pm.down_bid+"Â¢");
-            set("pm-slug",pm.slug);set("pm-status",pm.status);
-        }else{
-            set("pm-connection","â POLYMARKET NO DISPONIBLE: "+(pm.error||"sin datos"));
-            el("pm-connection").style.color="#ff526b";
-            set("pm-question",pm.question);set("pm-up","--");set("pm-down","--");
-            set("pm-upbid","--");set("pm-downbid","--");set("pm-slug",pm.slug);
-            set("pm-status",pm.status);
-        }
-        set("updated","Ãltima actualizaciÃ³n: "+data.updated);
-    }catch(error){
-        console.error(error);
-        set("connection","â ERROR KRAKEN: "+error.message);
-        el("connection").style.color="#ff526b";
-    }
+ try{
+  const response=await fetch("/api/data",{cache:"no-store"});if(!response.ok)throw Error("HTTP "+response.status);const d=await response.json();if(d.error)throw Error(d.error);
+  const s=d.signal,ind=d.indicators,pm=d.polymarket;
+  set("connection","â CONECTADO A KRAKEN");set("connection-footer","â Kraken conectado â¢ "+(pm&&pm.connected?"â Polymarket conectado":"Polymarket sin conexiÃ³n"));
+  set("price",money(d.price));set("price-change","BTC/USD â¢ Datos de Kraken");set("remaining",d.remaining);
+  const secs=Number(d.remaining.split(":")[0])*60+Number(d.remaining.split(":")[1]);set("timerbar","");el("timerbar").style.width=((300-secs)/300*100)+"%";
+  set("direction",s.direction);el("direction").className="signal-word "+tone(s.direction);set("probability","Puntaje: "+s.probability+"%");el("probability").className="prob "+tone(s.direction);set("reason",s.reason);
+  set("strength",d.strength+"%");set("strength2",d.strength+"%");const bars=el("strength-meter").querySelectorAll("i");bars.forEach((b,i)=>b.classList.toggle("active",i<Math.round(d.strength/100*6)));
+  set("trend-general",d.timeframes["5M"]);el("trend-general").className=tone(d.timeframes["5M"]);
+  set("pattern",d.pattern.name);set("pattern-direction",d.pattern.direction);
+  set("rsi",ind.rsi);set("macd",ind.macd);set("momentum",ind.momentum+"%");set("volume",ind.volume);
+  ["ema5","ema13","ema21"].forEach(k=>set(k,money(ind[k])));
+  setTrend("tf1",d.timeframes["1M"]);setTrend("tf5",d.timeframes["5M"]);setTrend("tf15",d.timeframes["15M"]);
+  set("doji-status",d.doji.status);el("doji-status").className=tone(d.doji.direction);set("doji-box",d.doji.description);
+  ["support1","support2","resistance1","resistance2"].forEach(k=>set(k,money(d.levels[k])));
+  ["conservative","average","optimistic"].forEach(k=>set(k,money(d.projections[k])));set("estimated",money(d.price));
+  ["open","high","low","close"].forEach(k=>set(k,money(d.ohlc[k])));
+  set("conclusion",s.reason);set("finaldirection",s.direction);el("finaldirection").className="final-badge "+tone(s.direction);set("finalprob",s.probability+"%");
+  candleSeries.setData(d.candles.map(c=>({time:c.time,open:c.open,high:c.high,low:c.low,close:c.close})));
+  ema5Series.setData(lineData(d.candles,d.ema5_series));ema13Series.setData(lineData(d.candles,d.ema13_series));ema21Series.setData(lineData(d.candles,d.ema21_series));
+  if(!window.chartLoaded){chart.timeScale().fitContent();window.chartLoaded=true;}
+  if(pm&&pm.connected){set("pm-connection","â CONECTADO A POLYMARKET");set("pm-question",pm.question);set("pm-up",pm.up===null?"--":pm.up.toFixed(1)+"Â¢");set("pm-down",pm.down===null?"--":pm.down.toFixed(1)+"Â¢");set("pm-upbid","Bid: "+(pm.up_bid===null?"--":pm.up_bid.toFixed(1)+"Â¢"));set("pm-downbid","Bid: "+(pm.down_bid===null?"--":pm.down_bid.toFixed(1)+"Â¢"));set("marketstatus",pm.status+" â¢ "+pm.slug);el("pm-connection").style.color="var(--green)";}
+  else{set("pm-connection","â POLYMARKET NO DISPONIBLE: "+((pm&&pm.error)||"sin datos"));set("pm-question",(pm&&pm.question)||"Mercado no encontrado");set("pm-up","--");set("pm-down","--");set("pm-upbid","Bid: --");set("pm-downbid","Bid: --");set("marketstatus","Reintentando conexiÃ³n...");el("pm-connection").style.color="var(--red)";}
+  set("updated","Ãltima actualizaciÃ³n: "+d.updated);
+ }catch(err){console.error(err);set("connection","â ERROR: "+err.message);}
 }
-refresh();
-setInterval(refresh,10000);
+refresh();setInterval(refresh,10000);
 </script>
 </body>
 </html>
@@ -709,6 +561,13 @@ setInterval(refresh,10000);
 # ==========================================================
 # RUTAS FLASK
 # ==========================================================
+@app.after_request
+def set_utf8_charset(response):
+    if response.mimetype == "text/html":
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+    return response
+
+
 @app.route("/")
 def home():
     return render_template_string(HTML)
@@ -727,7 +586,8 @@ def api_data():
             _cache["data"] = data
             _cache["updated"] = now
     return jsonify(data)
-    
+
+
 @app.route("/health")
 def health():
     return jsonify({"status": "ok", "app": "POLYMARKET BTC 5M SIGNAL BOT"})
@@ -736,5 +596,3 @@ def health():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
-
-    
