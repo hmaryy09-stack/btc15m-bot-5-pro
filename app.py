@@ -254,14 +254,15 @@ def rsi_status(value):
 
 
 # ==========================================
-# ANÁLISIS PRINCIPAL
-# SIEMPRE ELIGE SUBE O BAJA
+# ANÁLISIS
+# SIEMPRE SUBE O BAJA
 # ==========================================
 
 def analyze(data, up, down):
 
     values = [x["close"] for x in data]
 
+    # Si faltan datos técnicos, utiliza el mercado
     if len(values) < 20:
 
         if up is not None and down is not None:
@@ -273,7 +274,6 @@ def analyze(data, up, down):
 
     fast = ema(values, 5)
     slow = ema(values, 13)
-
     rv = rsi(values)
 
     momentum = (
@@ -304,7 +304,7 @@ def analyze(data, up, down):
 
     strength = max(up_count, down_count)
 
-    # Dirección técnica
+    # Dirección principal
     if up_count > down_count:
         direction = "SUBE"
 
@@ -312,44 +312,21 @@ def analyze(data, up, down):
         direction = "BAJA"
 
     else:
-        # Desempate por momentum
-        if momentum > 0:
-            direction = "SUBE"
+        # Desempate por mercado
+        if up is not None and down is not None:
+            direction = "SUBE" if up >= down else "BAJA"
 
-        elif momentum < 0:
-            direction = "BAJA"
-
-        # Segundo desempate por EMA
-        elif fast >= slow:
+        # Segundo desempate
+        elif momentum >= 0:
             direction = "SUBE"
 
         else:
             direction = "BAJA"
 
-    # Polymarket como desempate adicional
-    if up_count == down_count:
-
-        if up is not None and down is not None:
-            direction = (
-                "SUBE" if up >= down else "BAJA"
-            )
-
-    # Puntuación técnica, NO probabilidad real
+    # Puntuación técnica, no probabilidad real
     score = 50 + strength * 10
 
-    if direction == "SUBE" and up_count == 3:
-        score = 85
-
-    elif direction == "BAJA" and down_count == 3:
-        score = 85
-
-    return (
-        direction,
-        score,
-        strength,
-        rv,
-        momentum
-    )
+    return direction, score, strength, rv, momentum
 
 
 # ==========================================
@@ -371,6 +348,7 @@ def save_signal(
             (slug,)
         ).fetchone()
 
+        # No cambiar una señal ya registrada
         if row and row["direction"]:
             return
 
@@ -551,6 +529,7 @@ HTML = """
 <html lang="es">
 
 <head>
+
 <meta charset="UTF-8">
 
 <meta name="viewport"
@@ -831,7 +810,7 @@ margin-top:15px;
 </div>
 
 <div class="metric">
-<div class="small">CIERRE</div>
+<div class="small">CIERRE DEL INTERVALO</div>
 <div class="value">{{close}}</div>
 </div>
 
@@ -931,30 +910,32 @@ Dirección del mercado: <b>{{md}}</b>
 </div>
 
 
+<!-- ESTADÍSTICAS ACTUALIZADAS -->
+
 <div class="card">
 
-<div class="label">ESTADÍSTICAS REALES</div>
+<div class="label">RESULTADOS DE LAS SEÑALES</div>
 
 <div class="grid">
 
 <div class="metric stat">
-<div class="small">SEÑALES CERRADAS</div>
+<div class="small">🟢 ACERTADAS</div>
+<div class="value up">{{wins}}</div>
+</div>
+
+<div class="metric stat">
+<div class="small">🔴 FALLIDAS</div>
+<div class="value down">{{losses}}</div>
+</div>
+
+<div class="metric stat">
+<div class="small">TOTAL CERRADAS</div>
 <div class="value">{{total}}</div>
 </div>
 
 <div class="metric stat">
 <div class="small">PRECISIÓN</div>
 <div class="value up">{{accuracy}}%</div>
-</div>
-
-<div class="metric stat">
-<div class="small">ACERTADAS</div>
-<div class="value up">{{wins}}</div>
-</div>
-
-<div class="metric stat">
-<div class="small">FALLIDAS</div>
-<div class="value down">{{losses}}</div>
 </div>
 
 </div>
@@ -1076,7 +1057,7 @@ def home():
         down_price
     )
 
-    # Registrar primera señal del intervalo
+    # Registrar la primera señal del intervalo
     if market and b is not None:
 
         market_entry = (
@@ -1107,7 +1088,7 @@ def home():
 
         lock_text = "📡 SEÑAL EN VIVO"
 
-    # Comprobar mercado anterior
+    # Comprobar resultado del mercado anterior
     old_slug = previous_slug()
 
     if b is not None:
@@ -1136,10 +1117,16 @@ def home():
     # Clasificación RSI
     rv_label = rsi_status(rv)
 
-    if rv_label in ("ALCISTA FUERTE", "ALCISTA MODERADO"):
+    if rv_label in (
+        "ALCISTA FUERTE",
+        "ALCISTA MODERADO"
+    ):
         rsi_class = "rsi-up"
 
-    elif rv_label in ("BAJISTA FUERTE", "BAJISTA MODERADO"):
+    elif rv_label in (
+        "BAJISTA FUERTE",
+        "BAJISTA MODERADO"
+    ):
         rsi_class = "rsi-down"
 
     else:
