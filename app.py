@@ -6,8 +6,12 @@ import os
 import time
 import math
 import threading
+import traceback
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 
@@ -22,23 +26,36 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 DB = os.path.join(DATA_DIR, "polymarket_v21.db")
 
-STATE = {}
-LOCK = threading.Lock()
 LOCAL = threading.local()
-
+START_LOCK = threading.Lock()
+WORKERS_STARTED = False
 
 # ==========================================
 # BASE DE DATOS
 # ==========================================
 
+@contextmanager
 def db():
+
     con = sqlite3.connect(DB, timeout=20)
     con.row_factory = sqlite3.Row
-    return con
+
+    try:
+        yield con
+        con.commit()
+
+    except Exception:
+        con.rollback()
+        raise
+
+    finally:
+        con.close()
 
 
 def init_db():
+
     with db() as con:
+
         con.execute("PRAGMA journal_mode=WAL")
 
         con.execute("""
@@ -60,39 +77,100 @@ def init_db():
         ON signals(created_at)
         """)
 
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS radar_state (
+            id INTEGER PRIMARY KEY,
+            payload TEXT,
+            updated INTEGER
+        )
+        """)
+
 
 init_db()
 
 
+def save_state(state):
+
+    payload = json.dumps(
+        state,
+        allow_nan=False
+    )
+
+    with db() as con:
+
+        con.execute("""
+        INSERT INTO radar_state (
+            id, payload, updated
+        )
+        VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            payload=excluded.payload,
+            updated=excluded.updated
+        """, (
+            payload,
+            int(time.time())
+        ))
+
+
+def load_state():
+
+    with db() as con:
+
+        row = con.execute("""
+        SELECT payload
+        FROM radar_state
+        WHERE id=1
+        """).fetchone()
+
+    if not row:
+        return {}
+
+    return json.loads(row["payload"])
+
+
 # ==========================================
-# CONEXIÓN API
+# CONEXIONES API
 # ==========================================
 
 def api(url, params=None):
 
     if not hasattr(LOCAL, "session"):
+
         LOCAL.session = requests.Session()
+
         LOCAL.session.headers.update({
-            "User-Agent": "BTC5M-TripleRadar/3.1"
+            "User-Agent": "BTC5M-TripleRadar/3.2",
+            "Accept": "application/json"
         })
 
     try:
-        r = LOCAL.session.get(
+
+        response = LOCAL.session.get(
             url,
             params=params,
-            timeout=5
+            timeout=(4, 7)
         )
 
-        r.raise_for_status()
+        response.raise_for_status()
 
-        return r.json()
+        return response.json()
 
-    except Exception:
+    except Exception as e:
+
+        print(
+            "API ERROR:",
+            url,
+            str(e),
+            flush=True
+        )
+
         return None
 
 
 def parse(value):
+
     try:
+
         result = (
             json.loads(value)
             if isinstance(value, str)
@@ -102,15 +180,30 @@ def parse(value):
         return result if isinstance(result, list) else []
 
     except Exception:
+
         return []
 
 
 def clamp(value, low, high):
+
     return max(low, min(high, value))
 
 
+def number(value):
+
+    try:
+
+        result = float(value)
+
+        return result if math.isfinite(result) else None
+
+    except Exception:
+
+        return None
+
+
 # ==========================================
-# BITCOIN EN VIVO
+# BITCOIN
 # ==========================================
 
 def btc_price():
@@ -121,11 +214,15 @@ def btc_price():
     )
 
     try:
-        return float(
+
+        value = number(
             next(iter(data["result"].values()))["c"][0]
         )
 
+        return value if value and value > 0 else None
+
     except Exception:
+
         return None
 
 
@@ -140,43 +237,61 @@ def candles():
     )
 
     try:
+
         key = next(
             k for k in data["result"]
             if k != "last"
         )
 
-        return [
-            {
+        result = []
+
+        for x in data["result"][key][:-1][-60:]:
+
+            row = {
                 "time": int(x[0]),
-                "open": float(x[1]),
-                "high": float(x[2]),
-                "low": float(x[3]),
-                "close": float(x[4]),
-                "volume": float(x[6])
+                "open": number(x[1]),
+                "high": number(x[2]),
+                "low": number(x[3]),
+                "close": number(x[4]),
+                "volume": number(x[6])
             }
-            for x in data["result"][key][:-1][-60:]
-        ]
+
+            if any(v is None for v in row.values()):
+                continue
+
+            if row["close"] <= 0:
+                continue
+
+            result.append(row)
+
+        return result
 
     except Exception:
+
         return []
 
 
 # ==========================================
-# MERCADOS POLYMARKET
+# POLYMARKET
 # ==========================================
 
 def current_slug():
 
-    start = (int(time.time()) // 300) * 300
+    start = int(time.time()) // 300 * 300
 
     return f"btc-updown-5m-{start}"
 
 
 def get_market(slug):
 
-    return api(
+    market = api(
         f"{GAMMA}/markets/slug/{slug}"
     )
+
+    if isinstance(market, dict):
+        return market
+
+    return None
 
 
 def tokens(market):
@@ -188,7 +303,7 @@ def tokens(market):
     ids = parse(market.get("clobTokenIds"))
 
     return {
-        str(name).lower(): str(token)
+        str(name).strip().lower(): str(token)
         for name, token in zip(outcomes, ids)
     }
 
@@ -204,26 +319,65 @@ def midpoint(token):
     )
 
     try:
-        value = float(data["mid"])
 
-        return value if 0 <= value <= 1 else None
+        value = number(data["mid"])
+
+        if value is not None and 0 <= value <= 1:
+            return value
 
     except Exception:
-        return None
+
+        pass
+
+    return None
 
 
 def market_prices(market):
 
+    if not market:
+        return None, None, "SIN DATOS"
+
     t = tokens(market)
 
-    return (
-        midpoint(t.get("up")),
-        midpoint(t.get("down"))
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        a = pool.submit(midpoint, t.get("up"))
+        b = pool.submit(midpoint, t.get("down"))
+
+        up = a.result()
+        down = b.result()
+
+    if up is not None and down is not None:
+
+        return up, down, "CLOB MIDPOINT"
+
+    # Respaldo: precios publicados por Gamma.
+
+    outcomes = parse(market.get("outcomes"))
+    prices = parse(market.get("outcomePrices"))
+
+    values = {
+        str(name).strip().lower(): number(price)
+        for name, price in zip(outcomes, prices)
+    }
+
+    up = values.get("up")
+    down = values.get("down")
+
+    if (
+        up is not None
+        and down is not None
+        and 0 <= up <= 1
+        and 0 <= down <= 1
+    ):
+
+        return up, down, "GAMMA REFERENCIA"
+
+    return None, None, "SIN DATOS"
 
 
 # ==========================================
-# INDICADORES TÉCNICOS
+# INDICADORES
 # ==========================================
 
 def ema(values, period):
@@ -236,7 +390,8 @@ def ema(values, period):
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = value * k + result * (1 - k)
+
+        result = value * k + result * (1-k)
 
     return result
 
@@ -247,7 +402,7 @@ def rsi(values, period=14):
         return 50
 
     changes = [
-        values[i] - values[i - 1]
+        values[i] - values[i-1]
         for i in range(1, len(values))
     ]
 
@@ -263,7 +418,7 @@ def rsi(values, period=14):
     if loss == 0:
         return 100
 
-    return 100 - (100 / (1 + gain / loss))
+    return 100 - 100 / (1 + gain/loss)
 
 
 def rsi_status(value):
@@ -288,9 +443,6 @@ def rsi_status(value):
 
 def intensity(value):
 
-    if value is None:
-        return "SIN DATOS"
-
     strength = abs(value - 50)
 
     if strength < 5:
@@ -307,9 +459,6 @@ def intensity(value):
 
 def trend(value):
 
-    if value is None:
-        return "SIN DATOS"
-
     if value >= 55:
         return "ALCISTA"
 
@@ -320,7 +469,7 @@ def trend(value):
 
 
 # ==========================================
-# RADAR 1: FUERZA TÉCNICA
+# RADAR 1
 # ==========================================
 
 def technical_radar(data):
@@ -347,46 +496,49 @@ def technical_radar(data):
 
     weighted = (
         math.tanh(gap / 0.10) * 0.35
-        + math.tanh((rv - 50) / 18) * 0.25
-        + math.tanh(momentum / 0.18) * 0.25
-        + math.tanh(long_gap / 0.15) * 0.15
+        + math.tanh((rv-50)/18) * 0.25
+        + math.tanh(momentum/0.18) * 0.25
+        + math.tanh(long_gap/0.15) * 0.15
     )
 
     up = round(
-        clamp(50 + weighted * 45, 5, 95),
+        clamp(50 + weighted*45, 5, 95),
         1
     )
 
     votes = [
-        "SUBE" if fast > slow else "BAJA"
-        if fast < slow else "NEUTRAL",
 
-        "SUBE" if rv > 50 else "BAJA"
-        if rv < 50 else "NEUTRAL",
+        "SUBE" if fast > slow else
+        "BAJA" if fast < slow else "NEUTRAL",
 
-        "SUBE" if momentum > 0 else "BAJA"
-        if momentum < 0 else "NEUTRAL"
+        "SUBE" if rv > 50 else
+        "BAJA" if rv < 50 else "NEUTRAL",
+
+        "SUBE" if momentum > 0 else
+        "BAJA" if momentum < 0 else "NEUTRAL"
     ]
 
     return {
+
         "up": up,
-        "down": round(100 - up, 1),
+        "down": round(100-up, 1),
         "trend": trend(up),
         "intensity": intensity(up),
         "rsi": round(rv, 1),
         "rsi_status": rsi_status(rv),
         "momentum": round(momentum, 3),
+
         "ema": (
-            "ALCISTA" if fast > slow
-            else "BAJISTA" if fast < slow
-            else "NEUTRAL"
+            "ALCISTA" if fast > slow else
+            "BAJISTA" if fast < slow else "NEUTRAL"
         ),
+
         "votes": votes
     }
 
 
 # ==========================================
-# RADAR 2: PRESIÓN DEL MERCADO
+# RADAR 2
 # ==========================================
 
 def pressure_radar(data):
@@ -394,81 +546,69 @@ def pressure_radar(data):
     if len(data) < 25:
         return None
 
-    recent = data[-8:]
-
     buy = 0
     sell = 0
 
-    for row in recent:
+    for row in data[-8:]:
 
         spread = row["high"] - row["low"]
 
-        if spread <= 0:
-            position = 0.5
-
-        else:
-            position = clamp(
-                (row["close"] - row["low"]) / spread,
+        position = (
+            clamp(
+                (row["close"]-row["low"])/spread,
                 0,
                 1
             )
+            if spread > 0 else 0.5
+        )
 
         buy += row["volume"] * position
-        sell += row["volume"] * (1 - position)
+        sell += row["volume"] * (1-position)
 
     total = buy + sell
 
-    if total > 0:
-        up = round(buy / total * 100, 1)
-    else:
-        up = 50
+    if total <= 0:
+        return None
 
-    down = round(100 - up, 1)
+    up = round(buy/total*100, 1)
 
     values = [x["close"] for x in data]
 
     last_change = (
-        (values[-1] - values[-2])
-        / values[-2] * 100
+        (values[-1]-values[-2])
+        / values[-2]*100
     )
 
     previous_change = (
-        (values[-2] - values[-3])
-        / values[-3] * 100
+        (values[-2]-values[-3])
+        / values[-3]*100
     )
 
     acceleration = round(
         clamp(
-            (last_change - previous_change) * 500,
+            (last_change-previous_change)*500,
             -100,
             100
         ),
         1
     )
 
-    previous_volumes = [
+    volumes = [
         x["volume"]
         for x in data[-21:-1]
     ]
 
-    average_volume = (
-        sum(previous_volumes)
-        / len(previous_volumes)
-    )
+    average = sum(volumes)/len(volumes)
 
-    relative_volume = (
-        round(
-            data[-1]["volume"] / average_volume,
-            2
-        )
-        if average_volume > 0 else None
+    relative = (
+        round(data[-1]["volume"]/average, 2)
+        if average > 0 else None
     )
 
     volume_status = (
-        "SIN DATOS" if relative_volume is None
-        else "ALTO" if relative_volume >= 1.5
-        else "BAJO" if relative_volume < 0.7
-        else "NORMAL"
+        "SIN DATOS" if relative is None else
+        "ALTO" if relative >= 1.5 else
+        "BAJO" if relative < 0.7 else "NORMAL"
     )
 
     rv = rsi(values)
@@ -485,20 +625,21 @@ def pressure_radar(data):
     exhaustion = (
         "POSIBLE"
         if (
-            abs(up - 50) > 20
-            and relative_volume is not None
-            and relative_volume < 0.7
+            abs(up-50) > 20
+            and relative is not None
+            and relative < 0.7
         )
         else "NO DETECTADO"
     )
 
     return {
+
         "up": up,
-        "down": down,
+        "down": round(100-up, 1),
         "trend": trend(up),
         "intensity": intensity(up),
         "acceleration": acceleration,
-        "volume": relative_volume,
+        "volume": relative,
         "volume_status": volume_status,
         "reversal": reversal,
         "exhaustion": exhaustion
@@ -506,10 +647,10 @@ def pressure_radar(data):
 
 
 # ==========================================
-# RADAR 3: POLYMARKET
+# RADAR 3
 # ==========================================
 
-def polymarket_radar(up, down):
+def polymarket_radar(up, down, source):
 
     if up is None or down is None:
         return None
@@ -517,63 +658,64 @@ def polymarket_radar(up, down):
     if up + down <= 0:
         return None
 
-    normalized_up = round(
-        up / (up + down) * 100,
+    normalized = round(
+        up/(up+down)*100,
         1
     )
 
     return {
-        "up": normalized_up,
-        "down": round(100 - normalized_up, 1),
-        "raw_up": round(up * 100, 1),
-        "raw_down": round(down * 100, 1),
-        "trend": trend(normalized_up),
-        "intensity": intensity(normalized_up)
+
+        "up": normalized,
+        "down": round(100-normalized, 1),
+        "raw_up": round(up*100, 1),
+        "raw_down": round(down*100, 1),
+        "trend": trend(normalized),
+        "intensity": intensity(normalized),
+        "source": source
     }
 
 
 # ==========================================
-# SEÑAL PRINCIPAL
+# ANÁLISIS COMBINADO
 # ==========================================
 
 def analyze(technical, pressure, market):
 
     parts = []
 
-    if technical is not None:
+    if technical:
         parts.append((technical["up"], 0.45))
 
-    if pressure is not None:
+    if pressure:
         parts.append((pressure["up"], 0.25))
 
-    if market is not None:
+    if market:
         parts.append((market["up"], 0.30))
 
     if not parts:
         return None
 
-    weight = sum(x[1] for x in parts)
+    weight = sum(w for _, w in parts)
 
-    up = sum(
-        value * w for value, w in parts
-    ) / weight
-
-    up = round(up, 1)
+    up = round(
+        sum(v*w for v, w in parts)/weight,
+        1
+    )
 
     direction = "SUBE" if up >= 50 else "BAJA"
 
-    score = up if direction == "SUBE" else 100 - up
-
     return {
+
         "direction": direction,
         "up": up,
-        "down": round(100 - up, 1),
-        "score": round(score, 1)
+        "down": round(100-up, 1),
+        "score": round(max(up, 100-up), 1),
+        "radars": len(parts)
     }
 
 
 # ==========================================
-# BLOQUEAR SEÑAL
+# SEÑAL FIJA
 # ==========================================
 
 def save_signal(slug, direction, score, btc, price):
@@ -611,11 +753,11 @@ def get_signal(slug):
         WHERE slug=?
         """, (slug,)).fetchone()
 
-        return dict(row) if row else None
+    return dict(row) if row else None
 
 
 # ==========================================
-# VERIFICAR RESULTADOS
+# RESULTADOS OFICIALES
 # ==========================================
 
 def settle_market(slug):
@@ -628,15 +770,20 @@ def settle_market(slug):
     if market.get("closed") is not True:
         return False
 
+    resolution = market.get("umaResolutionStatus")
+
+    if resolution and str(resolution).lower() != "resolved":
+        return False
+
     outcomes = parse(market.get("outcomes"))
     prices = parse(market.get("outcomePrices"))
 
     if len(outcomes) != 2 or len(prices) != 2:
         return False
 
-    try:
-        prices = [float(x) for x in prices]
-    except Exception:
+    prices = [number(x) for x in prices]
+
+    if any(x is None for x in prices):
         return False
 
     if sorted(prices) != [0.0, 1.0]:
@@ -644,15 +791,12 @@ def settle_market(slug):
 
     actual = str(
         outcomes[prices.index(1.0)]
-    ).upper()
+    ).strip().upper()
 
     if actual not in ("UP", "DOWN"):
         return False
 
-    actual = (
-        "SUBE" if actual == "UP"
-        else "BAJA"
-    )
+    actual = "SUBE" if actual == "UP" else "BAJA"
 
     with db() as con:
 
@@ -683,6 +827,13 @@ def settle_market(slug):
             slug
         ))
 
+    print(
+        "RESULTADO:",
+        slug,
+        result,
+        flush=True
+    )
+
     return True
 
 
@@ -702,15 +853,14 @@ def settlement_worker():
                 SELECT slug
                 FROM signals
                 WHERE result='PENDING'
-                ORDER BY created_at DESC
+                ORDER BY created_at ASC
                 """).fetchall()
 
             active = {row["slug"] for row in rows}
 
             retry = {
-                slug: value
-                for slug, value in retry.items()
-                if slug in active
+                k: v for k, v in retry.items()
+                if k in active
             }
 
             due = []
@@ -720,8 +870,11 @@ def settlement_worker():
                 slug = row["slug"]
 
                 try:
-                    end = int(slug.split("-")[-1]) + 300
+
+                    end = int(slug.split("-")[-1])+300
+
                 except Exception:
+
                     continue
 
                 if now < end:
@@ -734,25 +887,24 @@ def settlement_worker():
 
             for slug in due[:10]:
 
-                success = settle_market(slug)
+                if not settle_market(slug):
 
-                if not success:
-                    retry[slug] = int(time.time()) + 30
+                    retry[slug] = int(time.time())+30
 
-        except Exception as e:
+        except Exception:
 
-            print("Settlement:", e, flush=True)
+            traceback.print_exc()
 
         time.sleep(15)
 
 
 # ==========================================
-# ESTADÍSTICAS 24 HORAS
+# ESTADÍSTICAS
 # ==========================================
 
 def statistics():
 
-    cutoff = int(time.time()) - 86400
+    cutoff = int(time.time())-86400
 
     with db() as con:
 
@@ -768,17 +920,6 @@ def statistics():
             for x in rows
         }
 
-        wins = counts.get("WIN", 0)
-        losses = counts.get("LOSS", 0)
-        pending = counts.get("PENDING", 0)
-
-        total = wins + losses
-
-        accuracy = (
-            round(wins / total * 100, 1)
-            if total else None
-        )
-
         recent = con.execute("""
         SELECT slug, direction, score,
                result, created_at
@@ -787,6 +928,17 @@ def statistics():
         LIMIT 10
         """).fetchall()
 
+    wins = counts.get("WIN", 0)
+    losses = counts.get("LOSS", 0)
+    pending = counts.get("PENDING", 0)
+
+    total = wins + losses
+
+    accuracy = (
+        round(wins/total*100, 1)
+        if total else None
+    )
+
     history = []
 
     for row in recent:
@@ -794,17 +946,22 @@ def statistics():
         item = dict(row)
 
         try:
+
             stamp = int(item["slug"].split("-")[-1])
+
         except Exception:
+
             stamp = item["created_at"]
 
         item["hour"] = datetime.fromtimestamp(
-            stamp, NY
+            stamp,
+            NY
         ).strftime("%I:%M %p")
 
         history.append(item)
 
     return {
+
         "wins": wins,
         "losses": losses,
         "pending": pending,
@@ -815,25 +972,33 @@ def statistics():
 
 
 # ==========================================
-# ACTUALIZACIÓN CONTINUA
+# ACTUALIZACIÓN CORREGIDA
 # ==========================================
 
 def update_state():
 
-    global STATE
-
     slug = current_slug()
 
-    btc = btc_price()
-    data = candles()
+    with ThreadPoolExecutor(max_workers=3) as pool:
 
-    market = get_market(slug)
+        btc_task = pool.submit(btc_price)
+        candle_task = pool.submit(candles)
+        market_task = pool.submit(get_market, slug)
 
-    up_price, down_price = market_prices(market)
+        btc = btc_task.result()
+        data = candle_task.result()
+        market = market_task.result()
+
+    up_price, down_price, source = market_prices(market)
 
     technical = technical_radar(data)
     pressure = pressure_radar(data)
-    poly = polymarket_radar(up_price, down_price)
+
+    poly = polymarket_radar(
+        up_price,
+        down_price,
+        source
+    )
 
     analysis = analyze(
         technical,
@@ -844,15 +1009,16 @@ def update_state():
     if slug != current_slug():
         return
 
-    if (
-        analysis
+    complete = bool(
+        btc is not None
         and technical
         and pressure
         and poly
         and market
         and market.get("closed") is not True
-        and btc is not None
-    ):
+    )
+
+    if complete and analysis:
 
         save_signal(
             slug,
@@ -866,20 +1032,17 @@ def update_state():
 
     locked = get_signal(slug)
 
-    if locked:
+    direction = (
+        locked["direction"]
+        if locked else
+        analysis["direction"]
+        if analysis else None
+    )
 
-        direction = locked["direction"]
-        initial_score = locked["score"]
-
-    elif analysis:
-
-        direction = analysis["direction"]
-        initial_score = None
-
-    else:
-
-        direction = None
-        initial_score = None
+    initial_score = (
+        locked["score"]
+        if locked else None
+    )
 
     confirmations = (
         technical["votes"].count(direction)
@@ -896,7 +1059,25 @@ def update_state():
             else analysis["down"]
         )
 
+    missing = []
+
+    if btc is None:
+        missing.append("PRECIO BTC")
+
+    if not technical:
+        missing.append("RADAR TÉCNICO")
+
+    if not pressure:
+        missing.append("RADAR PRESIÓN")
+
+    if not poly:
+        missing.append("POLYMARKET")
+
+    if not market:
+        missing.append("MERCADO")
+
     state = {
+
         "slug": slug,
         "btc": btc,
         "direction": direction,
@@ -909,36 +1090,75 @@ def update_state():
         "analysis": analysis,
         "confirmations": confirmations,
         "candles": data[-30:],
-        "end": int(slug.split("-")[-1]) + 300,
+        "end": int(slug.split("-")[-1])+300,
         "updated": int(time.time()),
-        "live": bool(
-            btc is not None
-            and technical
-            and pressure
-            and poly
-        )
+        "live": complete,
+        "missing": missing,
+        "source": source
     }
 
-    with LOCK:
-        STATE = state
+    save_state(state)
+
+    print(
+        "RADARES ACTUALIZADOS:",
+        slug,
+        "BTC:", btc,
+        "SEÑAL:", direction,
+        "FALTANTES:", missing,
+        flush=True
+    )
 
 
 def signal_worker():
 
     while True:
 
+        started = time.monotonic()
+
         try:
+
             update_state()
 
-        except Exception as e:
+        except Exception:
 
-            print("Signal:", e, flush=True)
+            traceback.print_exc()
 
-        time.sleep(5)
+        elapsed = time.monotonic()-started
+
+        time.sleep(max(1, 5-elapsed))
+
+
+def start_workers():
+
+    global WORKERS_STARTED
+
+    with START_LOCK:
+
+        if WORKERS_STARTED:
+            return
+
+        threading.Thread(
+            target=signal_worker,
+            daemon=True,
+            name="radar-worker"
+        ).start()
+
+        threading.Thread(
+            target=settlement_worker,
+            daemon=True,
+            name="settlement-worker"
+        ).start()
+
+        WORKERS_STARTED = True
+
+        print(
+            "TRIPLE RADAR V3.2 INICIADO",
+            flush=True
+        )
 
 
 # ==========================================
-# INTERFAZ TRIPLE RADAR PRO
+# DISEÑO TRIPLE RADAR PRO
 # ==========================================
 
 HTML = """
@@ -962,20 +1182,16 @@ content="width=device-width,initial-scale=1">
 --purple:#a85cff;
 --yellow:#ffcf65;
 --muted:#a8a2c4;
---bg:#05030d;
 }
 
 *{box-sizing:border-box}
 
 body{
 margin:0;
-color:#fff;
+color:white;
 font-family:Arial,sans-serif;
-background:
-radial-gradient(
-ellipse at top,
-#241044,
-#05030d 65%
+background:radial-gradient(
+ellipse at top,#241044,#05030d 65%
 );
 }
 
@@ -986,9 +1202,7 @@ padding:12px 0 25px;
 }
 
 .card{
-background:linear-gradient(
-145deg,#130c29,#090714
-);
+background:linear-gradient(145deg,#130c29,#090714);
 border:1px solid #8b4ae0;
 border-radius:15px;
 padding:15px;
@@ -1027,11 +1241,21 @@ margin-bottom:13px;
 
 .center{text-align:center}
 
-.hero{
+.hero,.grid2,.grid3,.grid4{
 display:grid;
+gap:9px;
+}
+
+.hero,.grid2{
 grid-template-columns:1fr 1fr;
-gap:10px;
-align-items:center;
+}
+
+.grid3{
+grid-template-columns:repeat(3,1fr);
+}
+
+.grid4{
+grid-template-columns:repeat(4,1fr);
 }
 
 .direction{
@@ -1043,24 +1267,6 @@ text-shadow:0 0 20px currentColor;
 .prob{
 font-size:38px;
 font-weight:950;
-}
-
-.grid2{
-display:grid;
-grid-template-columns:1fr 1fr;
-gap:9px;
-}
-
-.grid3{
-display:grid;
-grid-template-columns:repeat(3,1fr);
-gap:8px;
-}
-
-.grid4{
-display:grid;
-grid-template-columns:repeat(4,1fr);
-gap:8px;
 }
 
 .metric{
@@ -1085,6 +1291,7 @@ padding:12px;
 border-radius:11px;
 margin-top:10px;
 font-size:13px;
+line-height:1.5;
 }
 
 .kbar{
@@ -1097,16 +1304,12 @@ margin:13px 0;
 }
 
 .kg{
-background:linear-gradient(
-90deg,#008b64,#22ff9a
-);
+background:linear-gradient(90deg,#008b64,#22ff9a);
 transition:width .7s;
 }
 
 .kr{
-background:linear-gradient(
-90deg,#9c2448,#ff416d
-);
+background:linear-gradient(90deg,#9c2448,#ff416d);
 transition:width .7s;
 }
 
@@ -1122,9 +1325,6 @@ font-weight:950;
 margin-top:8px;
 }
 
-
-/* RADAR CIRCULAR ANIMADO */
-
 .radar{
 width:220px;
 height:220px;
@@ -1133,14 +1333,10 @@ position:relative;
 overflow:hidden;
 border-radius:50%;
 border:1px solid #7c59c5;
-background:
-radial-gradient(
-circle,
-#11152a,
-#070c19 70%
+background:radial-gradient(
+circle,#11152a,#070c19 70%
 );
-box-shadow:
-0 0 35px #7042db35,
+box-shadow:0 0 35px #7042db35,
 inset 0 0 25px #7344c322;
 }
 
@@ -1148,8 +1344,7 @@ inset 0 0 25px #7344c322;
 position:absolute;
 inset:0;
 border-radius:50%;
-background:
-repeating-radial-gradient(
+background:repeating-radial-gradient(
 circle,
 transparent 0px,
 transparent 25px,
@@ -1182,9 +1377,7 @@ background:#8170c94d;
 position:absolute;
 inset:0;
 border-radius:50%;
-background:
-conic-gradient(
-from 0deg,
+background:conic-gradient(
 transparent 0deg,
 transparent 290deg,
 #9569ff05 300deg,
@@ -1278,11 +1471,8 @@ margin-top:5px;
 }
 
 .radar-card{
-background:
-radial-gradient(
-ellipse at center,
-#16142d,
-#090714 75%
+background:radial-gradient(
+ellipse at center,#16142d,#090714 75%
 );
 }
 
@@ -1298,9 +1488,7 @@ font-size:17px;
 
 .stat{text-align:center}
 
-.stat .value{
-font-size:30px;
-}
+.stat .value{font-size:30px}
 
 .chart{
 width:100%;
@@ -1336,13 +1524,9 @@ color:var(--muted);
 @media(max-width:600px){
 
 .brand{font-size:19px}
-
 .direction{font-size:35px}
-
 .prob{font-size:32px}
-
 .value{font-size:18px}
-
 .metric{padding:10px}
 
 .grid4{
@@ -1361,13 +1545,12 @@ height:205px;
 }
 
 </style>
+
 </head>
 
 <body>
 
 <div class="wrap">
-
-<!-- ENCABEZADO -->
 
 <div class="card head">
 
@@ -1379,7 +1562,7 @@ BTC • 5 MIN PRO
 </div>
 
 <div class="small purple">
-POLYMARKET • V3.1 TRIPLE RADAR
+POLYMARKET • V3.2 TRIPLE RADAR
 </div>
 
 </div>
@@ -1396,9 +1579,6 @@ CONECTANDO
 
 </div>
 
-
-<!-- SEÑAL PRINCIPAL -->
-
 <div class="card">
 
 <div class="label">
@@ -1409,25 +1589,15 @@ SEÑAL PRINCIPAL • 5 MINUTOS
 
 <div>
 
-<div id="direction" class="direction">
-—
-</div>
-
-<div id="lock" class="small">
-—
-</div>
+<div id="direction" class="direction">—</div>
+<div id="lock" class="small">—</div>
 
 </div>
 
 <div class="center">
 
-<div class="small">
-PUNTUACIÓN INICIAL
-</div>
-
-<div id="score" class="prob">
-—
-</div>
+<div class="small">PUNTUACIÓN INICIAL</div>
+<div id="score" class="prob">—</div>
 
 </div>
 
@@ -1438,7 +1608,6 @@ PUNTUACIÓN INICIAL
 <div class="metric">
 
 <div class="small">BTC ACTUAL</div>
-
 <div id="btc" class="value">—</div>
 
 </div>
@@ -1446,17 +1615,13 @@ PUNTUACIÓN INICIAL
 <div class="metric">
 
 <div class="small">CIERRE</div>
-
-<div id="timer" class="value purple">
-—:—
-</div>
+<div id="timer" class="value purple">—:—</div>
 
 </div>
 
 <div class="metric">
 
 <div class="small">CONFIRMACIONES</div>
-
 <div id="conf" class="value">—</div>
 
 </div>
@@ -1467,21 +1632,17 @@ PUNTUACIÓN INICIAL
 Conectando con los datos...
 </div>
 
+<div id="diagnostic" class="small"
+style="margin-top:10px"></div>
+
 </div>
-
-
-<!-- GRÁFICA -->
 
 <div class="card">
 
-<div class="label">
-GRÁFICA BTC/USD
-</div>
+<div class="label">GRÁFICA BTC/USD</div>
 
-<svg id="chart"
-class="chart"
-viewBox="0 0 400 190">
-</svg>
+<svg id="chart" class="chart"
+viewBox="0 0 400 190"></svg>
 
 <div class="small">
 Kraken • Velas cerradas de 1 minuto
@@ -1489,399 +1650,25 @@ Kraken • Velas cerradas de 1 minuto
 
 </div>
 
-
-<!-- RADAR 1 -->
-
-<div class="card radar-card">
-
-<div class="radar-title">
-📡 RADAR 1 • FUERZA TÉCNICA
-</div>
-
-<div class="radar-sub">
-EMA • RSI • MOMENTUM
-</div>
-
-<div class="radar">
-
-<div class="radar-grid"></div>
-<div class="sweep"></div>
-
-<i class="dot dot1"></i>
-<i class="dot dot2"></i>
-<i class="dot dot3"></i>
-<i class="dot dot4"></i>
-
-<div class="radar-core">
-
-<div id="t-main" class="radar-number">
-—
-</div>
-
-<div id="t-trend" class="radar-status">
-—
-</div>
-
-</div>
-
-</div>
-
-<div class="split">
-
-<div class="center">
-
-<div class="small">ALCISTA</div>
-
-<div id="t-up" class="percent up">—</div>
-
-</div>
-
-<div class="center">
-
-<div class="small">BAJISTA</div>
-
-<div id="t-down" class="percent down">—</div>
-
-</div>
-
-</div>
-
-<div class="kbar">
-
-<div id="t-g" class="kg"></div>
-<div id="t-r" class="kr"></div>
-
-</div>
-
-<div class="radar-metrics">
-
-<div class="metric">
-
-<div class="small">TENDENCIA</div>
-
-<div id="t-direction" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">INTENSIDAD</div>
-
-<div id="t-intensity" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">EMA 5 / EMA 13</div>
-
-<div id="ema" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">RSI 14</div>
-
-<div id="rsi" class="value">—</div>
-
-<div id="rsi-status" class="small">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">MOMENTUM</div>
-
-<div id="mom" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">FUERZA TÉCNICA</div>
-
-<div id="technical-conf" class="value">—</div>
-
-</div>
-
-</div>
-
-</div>
-
-
-<!-- RADAR 2 -->
-
-<div class="card radar-card">
-
-<div class="radar-title">
-📡 RADAR 2 • PRESIÓN DEL MERCADO
-</div>
-
-<div class="radar-sub">
-VOLUMEN • ACELERACIÓN • REVERSIÓN
-</div>
-
-<div class="radar">
-
-<div class="radar-grid"></div>
-<div class="sweep"></div>
-
-<i class="dot dot1"></i>
-<i class="dot dot2"></i>
-<i class="dot dot3"></i>
-<i class="dot dot4"></i>
-
-<div class="radar-core">
-
-<div id="p-main" class="radar-number">
-—
-</div>
-
-<div id="p-trend" class="radar-status">
-—
-</div>
-
-</div>
-
-</div>
-
-<div class="split">
-
-<div class="center">
-
-<div class="small">COMPRADORA EST.</div>
-
-<div id="p-up" class="percent up">—</div>
-
-</div>
-
-<div class="center">
-
-<div class="small">VENDEDORA EST.</div>
-
-<div id="p-down" class="percent down">—</div>
-
-</div>
-
-</div>
-
-<div class="kbar">
-
-<div id="p-g" class="kg"></div>
-<div id="p-r" class="kr"></div>
-
-</div>
-
-<div class="radar-metrics">
-
-<div class="metric">
-
-<div class="small">TENDENCIA DOMINANTE</div>
-
-<div id="p-direction" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">INTENSIDAD</div>
-
-<div id="p-intensity" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">ACELERACIÓN</div>
-
-<div id="acceleration" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">VOLUMEN RELATIVO</div>
-
-<div id="volume" class="value">—</div>
-
-<div id="volume-status" class="small">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">POSIBLE REVERSIÓN</div>
-
-<div id="reversal" class="value yellow">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">POSIBLE AGOTAMIENTO</div>
-
-<div id="exhaustion" class="value yellow">—</div>
-
-</div>
-
-</div>
-
-<div class="small" style="margin-top:12px">
-
-Presión estimada mediante precio y volumen
-de las velas. No mide órdenes reales.
-
-</div>
-
-</div>
-
-
-<!-- RADAR 3 -->
-
-<div class="card radar-card">
-
-<div class="radar-title">
-📡 RADAR 3 • POLYMARKET
-</div>
-
-<div class="radar-sub">
-PRECIOS DE LOS CONTRATOS • BTC 5M
-</div>
-
-<div class="radar">
-
-<div class="radar-grid"></div>
-<div class="sweep"></div>
-
-<i class="dot dot1"></i>
-<i class="dot dot2"></i>
-<i class="dot dot3"></i>
-<i class="dot dot4"></i>
-
-<div class="radar-core">
-
-<div id="m-main" class="radar-number">
-—
-</div>
-
-<div id="m-trend" class="radar-status">
-—
-</div>
-
-</div>
-
-</div>
-
-<div class="split">
-
-<div class="center">
-
-<div class="small">UP</div>
-
-<div id="m-up" class="percent up">—</div>
-
-</div>
-
-<div class="center">
-
-<div class="small">DOWN</div>
-
-<div id="m-down" class="percent down">—</div>
-
-</div>
-
-</div>
-
-<div class="kbar">
-
-<div id="m-g" class="kg"></div>
-<div id="m-r" class="kr"></div>
-
-</div>
-
-<div class="radar-metrics">
-
-<div class="metric">
-
-<div class="small">TENDENCIA</div>
-
-<div id="m-direction" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">INTENSIDAD</div>
-
-<div id="m-intensity" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">PRECIO UP</div>
-
-<div id="raw-up" class="value up">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">PRECIO DOWN</div>
-
-<div id="raw-down" class="value down">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">COINCIDENCIA</div>
-
-<div id="agreement" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">DIFERENCIA TÉCNICA</div>
-
-<div id="difference" class="value">—</div>
-
-</div>
-
-</div>
-
-</div>
-
-
-<!-- RESUMEN DE LOS TRES RADARES -->
+<div id="radars"></div>
 
 <div class="card">
 
-<div class="label">
-ANÁLISIS COMBINADO
-</div>
+<div class="label">ANÁLISIS COMBINADO</div>
 
 <div class="grid2">
 
 <div class="metric center">
 
 <div class="small">SUBE</div>
-
-<div id="combined-up" class="value up">
-—
-</div>
+<div id="combined-up" class="value up">—</div>
 
 </div>
 
 <div class="metric center">
 
 <div class="small">BAJA</div>
-
-<div id="combined-down" class="value down">
-—
-</div>
+<div id="combined-down" class="value down">—</div>
 
 </div>
 
@@ -1895,16 +1682,11 @@ ANÁLISIS COMBINADO
 </div>
 
 <div class="small">
-
 Puntuación experimental, no probabilidad
 calibrada de acierto.
-
 </div>
 
 </div>
-
-
-<!-- ESTADÍSTICAS -->
 
 <div class="card">
 
@@ -1917,7 +1699,6 @@ RESULTADOS • ÚLTIMAS 24 HORAS
 <div class="metric stat">
 
 <div class="small up">✓ ACERTADAS</div>
-
 <div id="wins" class="value up">0</div>
 
 </div>
@@ -1925,7 +1706,6 @@ RESULTADOS • ÚLTIMAS 24 HORAS
 <div class="metric stat">
 
 <div class="small down">✕ FALLIDAS</div>
-
 <div id="losses" class="value down">0</div>
 
 </div>
@@ -1933,7 +1713,6 @@ RESULTADOS • ÚLTIMAS 24 HORAS
 <div class="metric stat">
 
 <div class="small yellow">◷ PENDIENTES</div>
-
 <div id="pending" class="value yellow">0</div>
 
 </div>
@@ -1941,7 +1720,6 @@ RESULTADOS • ÚLTIMAS 24 HORAS
 <div class="metric stat">
 
 <div class="small purple">◎ EFECTIVIDAD</div>
-
 <div id="accuracy" class="value purple">—</div>
 
 </div>
@@ -1951,15 +1729,11 @@ RESULTADOS • ÚLTIMAS 24 HORAS
 <div class="small" style="margin-top:12px">
 
 Total verificadas:
-
 <b id="total">0</b>
 
 </div>
 
 </div>
-
-
-<!-- HISTORIAL -->
 
 <div class="card">
 
@@ -1972,10 +1746,12 @@ HISTORIAL • ÚLTIMAS 10 SEÑALES
 <thead>
 
 <tr>
+
 <th>HORA NY</th>
 <th>SEÑAL</th>
 <th>PUNTOS</th>
 <th>RESULTADO</th>
+
 </tr>
 
 </thead>
@@ -1986,10 +1762,9 @@ HISTORIAL • ÚLTIMAS 10 SEÑALES
 
 </div>
 
-
 <div class="footer">
 
-POLYMARKET BTC 5M PRO V3.1
+POLYMARKET BTC 5M PRO V3.2
 
 <br>
 
@@ -2011,453 +1786,651 @@ Las estimaciones no garantizan resultados.
 
 </div>
 
-
 <script>
+
+const el = id => document.getElementById(id);
+
+function metric(id,label,extra=''){
+
+return `
+<div class="metric">
+<div class="small">${label}</div>
+<div id="${id}" class="value">—</div>
+${extra}
+</div>`;
+
+}
+
+function makeRadar(
+prefix,title,subtitle,left,right,metrics,note=''
+){
+
+return `
+<div class="card radar-card">
+
+<div class="radar-title">${title}</div>
+<div class="radar-sub">${subtitle}</div>
+
+<div class="radar">
+
+<div class="radar-grid"></div>
+<div class="sweep"></div>
+
+<i class="dot dot1"></i>
+<i class="dot dot2"></i>
+<i class="dot dot3"></i>
+<i class="dot dot4"></i>
+
+<div class="radar-core">
+
+<div id="${prefix}-main" class="radar-number">—</div>
+<div id="${prefix}-trend" class="radar-status">—</div>
+
+</div>
+
+</div>
+
+<div class="split">
+
+<div class="center">
+
+<div class="small">${left}</div>
+<div id="${prefix}-up" class="percent up">—</div>
+
+</div>
+
+<div class="center">
+
+<div class="small">${right}</div>
+<div id="${prefix}-down" class="percent down">—</div>
+
+</div>
+
+</div>
+
+<div class="kbar">
+
+<div id="${prefix}-g" class="kg"></div>
+<div id="${prefix}-r" class="kr"></div>
+
+</div>
+
+<div class="radar-metrics">
+
+${metric(prefix+'-direction','TENDENCIA')}
+${metric(prefix+'-intensity','INTENSIDAD')}
+${metrics}
+
+</div>
+
+<div class="small" style="margin-top:12px">
+${note}
+</div>
+
+</div>`;
+
+}
+
+el('radars').innerHTML =
+
+makeRadar(
+
+'t',
+
+'📡 RADAR 1 • FUERZA TÉCNICA',
+
+'EMA • RSI • MOMENTUM',
+
+'ALCISTA','BAJISTA',
+
+metric('ema','EMA 5 / EMA 13')+
+metric('rsi','RSI 14',
+'<div id="rsi-status" class="small">—</div>')+
+metric('mom','MOMENTUM')+
+metric('technical-conf','FUERZA TÉCNICA')
+
+)+
+
+makeRadar(
+
+'p',
+
+'📡 RADAR 2 • PRESIÓN DEL MERCADO',
+
+'VOLUMEN • ACELERACIÓN • REVERSIÓN',
+
+'COMPRADORA EST.','VENDEDORA EST.',
+
+metric('acceleration','ACELERACIÓN')+
+metric('volume','VOLUMEN RELATIVO',
+'<div id="volume-status" class="small">—</div>')+
+metric('reversal','POSIBLE REVERSIÓN')+
+metric('exhaustion','POSIBLE AGOTAMIENTO'),
+
+'Presión estimada mediante precio y volumen. No mide órdenes reales.'
+
+)+
+
+makeRadar(
+
+'m',
+
+'📡 RADAR 3 • POLYMARKET',
+
+'PRECIOS DE LOS CONTRATOS • BTC 5M',
+
+'UP','DOWN',
+
+metric('raw-up','PRECIO UP')+
+metric('raw-down','PRECIO DOWN')+
+metric('agreement','COINCIDENCIA')+
+metric('difference','DIFERENCIA TÉCNICA'),
+
+'<span id="market-source">—</span>'
+
+);
 
 let marketEnd = 0;
 let serverOffset = 0;
 let updating = false;
 
-const el = id => document.getElementById(id);
-
 function text(id,value){
 
-    el(id).textContent =
-        value === null || value === undefined
-        ? '—' : value;
+const node = el(id);
+
+if(!node)return;
+
+node.textContent =
+value===null || value===undefined
+? '—' : value;
 
 }
 
 function pct(value){
 
-    return value === null || value === undefined
-    ? '—'
-    : Number(value).toFixed(1)+'%';
+return value===null || value===undefined
+? '—'
+: Number(value).toFixed(1)+'%';
 
 }
 
 function color(id,value){
 
-    el(id).style.color =
-        value === 'ALCISTA' || value === 'SUBE'
-        ? '#22ff9a'
-        : value === 'BAJISTA' || value === 'BAJA'
-        ? '#ff416d'
-        : '#ffcf65';
+el(id).style.color =
+
+value==='ALCISTA' || value==='SUBE'
+? '#22ff9a'
+
+: value==='BAJISTA' || value==='BAJA'
+? '#ff416d'
+
+: '#ffcf65';
 
 }
 
 function radar(prefix,data){
 
-    const up = data ? data.up : null;
-    const down = data ? data.down : null;
+const up = data ? data.up : null;
+const down = data ? data.down : null;
 
-    text(prefix+'-up',pct(up));
-    text(prefix+'-down',pct(down));
+text(prefix+'-up',pct(up));
+text(prefix+'-down',pct(down));
 
-    text(
-        prefix+'-main',
-        data ? pct(Math.max(up,down)) : '—'
-    );
+text(
+prefix+'-main',
+data ? pct(Math.max(up,down)) : '—'
+);
 
-    text(
-        prefix+'-trend',
-        data ? data.trend : 'SIN DATOS'
-    );
+text(
+prefix+'-trend',
+data ? data.trend : 'SIN DATOS'
+);
 
-    text(
-        prefix+'-direction',
-        data ? data.trend : 'SIN DATOS'
-    );
+text(
+prefix+'-direction',
+data ? data.trend : 'SIN DATOS'
+);
 
-    text(
-        prefix+'-intensity',
-        data ? data.intensity : '—'
-    );
+text(
+prefix+'-intensity',
+data ? data.intensity : '—'
+);
 
-    color(
-        prefix+'-main',
-        data ? data.trend : null
-    );
+color(prefix+'-main',data?.trend);
+color(prefix+'-direction',data?.trend);
 
-    color(
-        prefix+'-direction',
-        data ? data.trend : null
-    );
-
-    el(prefix+'-g').style.width =
-        (up === null ? 0 : up)+'%';
-
-    el(prefix+'-r').style.width =
-        (down === null ? 0 : down)+'%';
+el(prefix+'-g').style.width = (up??0)+'%';
+el(prefix+'-r').style.width = (down??0)+'%';
 
 }
-
 
 function chart(rows){
 
-    const svg = el('chart');
+const svg = el('chart');
 
-    if(!rows || !rows.length){
+if(!rows || !rows.length){
 
-        svg.innerHTML =
-            '<text x="20" y="90" fill="#aaa">Sin datos</text>';
+svg.innerHTML =
+'<text x="20" y="90" fill="#aaa">Sin datos</text>';
 
-        return;
-
-    }
-
-    const high = Math.max(...rows.map(x=>x.high));
-    const low = Math.min(...rows.map(x=>x.low));
-
-    const spread = Math.max(high-low,.01);
-
-    const y = p => 10+(high-p)/spread*145;
-
-    const step = 330/rows.length;
-
-    let html = '';
-
-    for(let i=0;i<5;i++){
-
-        const yy = 10+i*36.25;
-        const price = high-i*spread/4;
-
-        html += `
-        <line x1="0" y1="${yy}"
-        x2="330" y2="${yy}"
-        stroke="#302743"
-        stroke-width=".6"/>
-
-        <text x="335" y="${yy+4}"
-        font-size="8" fill="#aaa">
-        ${price.toFixed(0)}
-        </text>`;
-
-    }
-
-    rows.forEach((r,i)=>{
-
-        const x = i*step+step/2;
-
-        const c = r.close>=r.open
-            ? '#22ff9a'
-            : '#ff416d';
-
-        html += `
-        <line x1="${x}"
-        y1="${y(r.high)}"
-        x2="${x}"
-        y2="${y(r.low)}"
-        stroke="${c}"/>
-
-        <rect
-        x="${x-step*.3}"
-        y="${Math.min(y(r.open),y(r.close))}"
-        width="${step*.6}"
-        height="${Math.max(1,Math.abs(y(r.open)-y(r.close)))}"
-        fill="${c}"
-        rx="1"/>`;
-
-        if(i%10===0){
-
-            const hour = new Date(
-                r.time*1000
-            ).toLocaleTimeString(
-                'en-US',
-                {
-                    hour:'numeric',
-                    minute:'2-digit',
-                    timeZone:'America/New_York'
-                }
-            );
-
-            html += `
-            <text x="${x}"
-            y="180"
-            font-size="8"
-            fill="#aaa">${hour}</text>`;
-
-        }
-
-    });
-
-    svg.innerHTML = html;
+return;
 
 }
 
+const high = Math.max(...rows.map(x=>x.high));
+const low = Math.min(...rows.map(x=>x.low));
+
+const spread = Math.max(high-low,.01);
+
+const y = p => 10+(high-p)/spread*145;
+
+const step = 330/rows.length;
+
+let html = '';
+
+for(let i=0;i<5;i++){
+
+const yy = 10+i*36.25;
+const price = high-i*spread/4;
+
+html += `
+<line x1="0" y1="${yy}"
+x2="330" y2="${yy}"
+stroke="#302743" stroke-width=".6"/>
+
+<text x="335" y="${yy+4}"
+font-size="8" fill="#aaa">
+${price.toFixed(0)}
+</text>`;
+
+}
+
+rows.forEach((r,i)=>{
+
+const x = i*step+step/2;
+
+const c = r.close>=r.open
+? '#22ff9a' : '#ff416d';
+
+html += `
+<line x1="${x}"
+y1="${y(r.high)}"
+x2="${x}"
+y2="${y(r.low)}"
+stroke="${c}"/>
+
+<rect
+x="${x-step*.3}"
+y="${Math.min(y(r.open),y(r.close))}"
+width="${step*.6}"
+height="${Math.max(1,Math.abs(y(r.open)-y(r.close)))}"
+fill="${c}"
+rx="1"/>`;
+
+if(i%10===0){
+
+const hour = new Date(r.time*1000)
+.toLocaleTimeString('en-US',{
+
+hour:'numeric',
+minute:'2-digit',
+timeZone:'America/New_York'
+
+});
+
+html += `
+<text x="${x}" y="180"
+font-size="8" fill="#aaa">
+${hour}
+</text>`;
+
+}
+
+});
+
+svg.innerHTML = html;
+
+}
 
 function history(rows){
 
-    const tbody = el('history');
+const tbody = el('history');
 
-    tbody.replaceChildren();
+tbody.replaceChildren();
 
-    for(const row of rows || []){
+for(const row of rows || []){
 
-        const tr = document.createElement('tr');
+const tr = document.createElement('tr');
 
-        const result =
-            row.result === 'WIN'
-            ? 'ACERTADA'
-            : row.result === 'LOSS'
-            ? 'FALLIDA'
-            : 'PENDIENTE';
+const result =
 
-        const values = [
-            row.hour,
-            row.direction,
-            row.score,
-            result
-        ];
+row.result==='WIN' ? 'ACERTADA' :
 
-        values.forEach((value,index)=>{
+row.result==='LOSS' ? 'FALLIDA' :
 
-            const td = document.createElement('td');
+'PENDIENTE';
 
-            td.textContent = value;
+const values = [
+row.hour,
+row.direction,
+row.score,
+result
+];
 
-            if(index===1){
+values.forEach((value,index)=>{
 
-                td.className =
-                    row.direction==='SUBE'
-                    ? 'up':'down';
+const td = document.createElement('td');
 
-            }
+td.textContent = value;
 
-            if(index===3){
+if(index===1){
 
-                td.className =
-                    row.result==='WIN'
-                    ? 'up'
-                    : row.result==='LOSS'
-                    ? 'down':'yellow';
-
-            }
-
-            tr.appendChild(td);
-
-        });
-
-        tbody.appendChild(tr);
-
-    }
+td.className =
+row.direction==='SUBE' ? 'up':'down';
 
 }
 
+if(index===3){
+
+td.className =
+
+row.result==='WIN' ? 'up' :
+
+row.result==='LOSS' ? 'down' :
+
+'yellow';
+
+}
+
+tr.appendChild(td);
+
+});
+
+tbody.appendChild(tr);
+
+}
+
+}
 
 async function update(){
 
-    if(updating)return;
+if(updating)return;
 
-    updating=true;
+updating=true;
 
-    try{
+try{
 
-        const response = await fetch(
-            '/api/state',
-            {cache:'no-store'}
-        );
+const response = await fetch(
+'/api/state',
+{cache:'no-store'}
+);
 
-        if(!response.ok)throw Error('API');
+if(!response.ok)throw Error('API');
 
-        const s = await response.json();
+const s = await response.json();
 
-        serverOffset =
-            s.server_time*1000-Date.now();
+serverOffset =
+s.server_time*1000-Date.now();
 
-        marketEnd = s.end || 0;
+marketEnd = s.end || 0;
 
-        const live = s.live &&
-            s.server_time-s.updated<45 &&
-            s.server_time<marketEnd;
+const fresh =
 
-        text(
-            'status',
-            live?'● EN VIVO':'● DATOS INCOMPLETOS'
-        );
+s.updated &&
+s.server_time-s.updated<45 &&
+s.server_time<marketEnd;
 
-        el('status').className =
-            live?'up':'yellow';
+const live = fresh && s.live;
 
-        text('clock',s.ny);
+text(
 
-        text(
-            'direction',
-            s.direction
-            ? (s.direction==='SUBE'?'▲ ':'▼ ')
-              +s.direction
-            : '—'
-        );
+'status',
 
-        color('direction',s.direction);
-        color('score',s.direction);
+live ? '● EN VIVO' :
 
-        text('score',pct(s.initial_score));
+fresh ? '● DATOS PARCIALES' :
 
-        text(
-            'lock',
-            s.locked
-            ? '🔒 SEÑAL BLOQUEADA'
-            : 'ESTIMACIÓN NO REGISTRADA'
-        );
+'● ACTUALIZANDO'
 
-        text(
-            'btc',
-            s.btc!=null
-            ? '$'+Number(s.btc).toLocaleString(
-                'en-US',
-                {
-                    minimumFractionDigits:2,
-                    maximumFractionDigits:2
-                }
-            )
-            : '—'
-        );
+);
 
-        text(
-            'conf',
-            s.confirmations!=null
-            ? s.confirmations+'/3'
-            : '—'
-        );
+el('status').className =
+live ? 'up':'yellow';
 
-        text(
-            'technical-conf',
-            s.confirmations!=null
-            ? s.confirmations+'/3'
-            : '—'
-        );
+text('clock',s.ny);
 
-        let message = 'Datos insuficientes.';
+const direction = fresh ? s.direction : null;
 
-        if(s.analysis && s.direction){
+text(
 
-            message =
-                'Apoyo actual a la señal fija: '
-                +pct(s.live_score)+'. ';
+'direction',
 
-            message +=
-                s.analysis.direction===s.direction
-                ? 'Radar alineado.'
-                : 'Radar contrario a la señal fija.';
+direction
+? (direction==='SUBE'?'▲ ':'▼ ')+direction
+: '—'
 
-        }
+);
 
-        text('message',message);
+color('direction',direction);
+color('score',direction);
 
-        radar('t',s.technical);
-        radar('p',s.pressure);
-        radar('m',s.poly);
+text(
+'score',
+fresh ? pct(s.initial_score) : '—'
+);
 
-        const t = s.technical || {};
-        const p = s.pressure || {};
-        const m = s.poly || {};
+text(
 
-        text('ema',t.ema);
-        color('ema',t.ema);
+'lock',
 
-        text('rsi',t.rsi);
-        text('rsi-status',t.rsi_status);
-        text('mom',pct(t.momentum));
+fresh && s.locked
+? '🔒 SEÑAL BLOQUEADA'
+: 'ESTIMACIÓN NO REGISTRADA'
 
-        text('acceleration',p.acceleration);
+);
 
-        text(
-            'volume',
-            p.volume!=null?p.volume+'x':'—'
-        );
+text(
 
-        text('volume-status',p.volume_status);
-        text('reversal',p.reversal);
-        text('exhaustion',p.exhaustion);
+'btc',
 
-        text('raw-up',pct(m.raw_up));
-        text('raw-down',pct(m.raw_down));
+fresh && s.btc!=null
 
-        text(
-            'agreement',
-            s.poly && s.direction
-            ? (
-                (m.up>=50?'SUBE':'BAJA')
-                ===s.direction
-                ? 'ALINEADO'
-                : 'CONTRARIO'
-            )
-            : '—'
-        );
+? '$'+Number(s.btc).toLocaleString(
+'en-US',
+{
+minimumFractionDigits:2,
+maximumFractionDigits:2
+})
 
-        text(
-            'difference',
-            s.poly && s.technical
-            ? Math.abs(m.up-t.up).toFixed(1)+' pp'
-            : '—'
-        );
+: '—'
 
-        const a = s.analysis || {};
+);
 
-        text('combined-up',pct(a.up));
-        text('combined-down',pct(a.down));
+const conf =
 
-        el('combined-g').style.width =
-            (a.up || 0)+'%';
+fresh && s.confirmations!=null
 
-        el('combined-r').style.width =
-            (a.down || 0)+'%';
+? s.confirmations+'/3'
 
-        text('wins',s.wins);
-        text('losses',s.losses);
-        text('pending',s.pending);
-        text('total',s.total);
-        text('accuracy',pct(s.accuracy));
+: '—';
 
-        chart(s.candles);
-        history(s.recent);
+text('conf',conf);
+text('technical-conf',conf);
 
-    }catch(e){
+let message = 'Obteniendo datos del mercado.';
 
-        text('status','● SIN CONEXIÓN');
+if(fresh && s.analysis && direction){
 
-        el('status').className='yellow';
+message =
 
-    }finally{
+(s.locked
+? 'Apoyo actual a la señal fija: '
+: 'Estimación provisional: ')
 
-        updating=false;
++pct(s.live_score)+'. ';
 
-    }
+message +=
+
+s.analysis.direction===direction
+
+? 'Radar alineado.'
+
+: 'Radar contrario a la señal fija.';
 
 }
 
+text('message',message);
+
+text(
+
+'diagnostic',
+
+s.missing?.length
+
+? 'Fuentes pendientes: '+s.missing.join(' • ')
+
+: fresh
+
+? 'Datos actualizados'
+
+: 'Esperando actualización del servidor'
+
+);
+
+const t = fresh ? s.technical : null;
+const p = fresh ? s.pressure : null;
+const m = fresh ? s.poly : null;
+
+radar('t',t);
+radar('p',p);
+radar('m',m);
+
+text('ema',t?.ema);
+color('ema',t?.ema);
+
+text('rsi',t?.rsi);
+text('rsi-status',t?.rsi_status);
+text('mom',pct(t?.momentum));
+
+text('acceleration',p?.acceleration);
+
+text(
+
+'volume',
+
+p?.volume!=null ? p.volume+'x':'—'
+
+);
+
+text('volume-status',p?.volume_status);
+text('reversal',p?.reversal);
+text('exhaustion',p?.exhaustion);
+
+text('raw-up',pct(m?.raw_up));
+text('raw-down',pct(m?.raw_down));
+
+text('market-source',m?.source);
+
+text(
+
+'agreement',
+
+m && direction
+
+? ((m.up>=50?'SUBE':'BAJA')===direction
+? 'ALINEADO':'CONTRARIO')
+
+: '—'
+
+);
+
+text(
+
+'difference',
+
+m && t
+
+? Math.abs(m.up-t.up).toFixed(1)+' pp'
+
+: '—'
+
+);
+
+const a = fresh ? s.analysis : null;
+
+text('combined-up',pct(a?.up));
+text('combined-down',pct(a?.down));
+
+el('combined-g').style.width =
+(a?.up??0)+'%';
+
+el('combined-r').style.width =
+(a?.down??0)+'%';
+
+text('wins',s.wins);
+text('losses',s.losses);
+text('pending',s.pending);
+text('total',s.total);
+text('accuracy',pct(s.accuracy));
+
+chart(fresh ? s.candles : []);
+history(s.recent);
+
+}catch(e){
+
+text('status','● SIN CONEXIÓN');
+
+el('status').className='yellow';
+
+console.error(e);
+
+}finally{
+
+updating=false;
+
+}
+
+}
 
 function countdown(){
 
-    if(!marketEnd)return;
+if(!marketEnd)return;
 
-    const seconds = Math.max(
-        0,
-        Math.ceil(
-            (
-                marketEnd*1000
-                -Date.now()
-                -serverOffset
-            )/1000
-        )
-    );
+const seconds = Math.max(
 
-    text(
-        'timer',
-        String(Math.floor(seconds/60)).padStart(2,'0')
-        +':'+
-        String(seconds%60).padStart(2,'0')
-    );
+0,
 
-    if(seconds===0){
+Math.ceil(
 
-        text('status','● NUEVO INTERVALO');
+(marketEnd*1000-Date.now()-serverOffset)/1000
 
-        el('status').className='yellow';
+)
 
-    }
+);
+
+text(
+
+'timer',
+
+String(Math.floor(seconds/60)).padStart(2,'0')
+
++':'+
+
+String(seconds%60).padStart(2,'0')
+
+);
+
+if(seconds===0){
+
+text('status','● NUEVO INTERVALO');
+
+el('status').className='yellow';
+
+text('direction','—');
+text('score','—');
+text('lock','ACTUALIZANDO INTERVALO');
+
+}
 
 }
 
@@ -2474,8 +2447,14 @@ setInterval(countdown,1000);
 
 
 # ==========================================
-# RUTAS
+# RUTAS CORREGIDAS
 # ==========================================
+
+@app.before_request
+def initialize_workers():
+
+    start_workers()
+
 
 @app.route("/")
 def home():
@@ -2486,8 +2465,20 @@ def home():
 @app.route("/api/state")
 def state_api():
 
-    with LOCK:
-        state = STATE.copy()
+    state = load_state()
+
+    slug = current_slug()
+
+    if state.get("slug") != slug:
+
+        state = {
+
+            "slug": slug,
+            "end": int(slug.split("-")[-1])+300,
+            "updated": 0,
+            "live": False,
+            "missing": ["ACTUALIZACIÓN DEL MERCADO"]
+        }
 
     state.update(statistics())
 
@@ -2497,42 +2488,42 @@ def state_api():
         "%I:%M:%S %p"
     )
 
-    return jsonify(state)
+    response = jsonify(state)
+
+    response.headers["Cache-Control"] = (
+        "no-store, no-cache, must-revalidate"
+    )
+
+    return response
 
 
 @app.route("/health")
 def health():
 
-    with LOCK:
-        updated = STATE.get("updated", 0)
+    state = load_state()
 
-    return {
+    return jsonify({
+
         "status": "ok",
-        "service": "BTC5M-TRIPLE-RADAR-V31",
+        "service": "BTC5M-TRIPLE-RADAR-V32",
         "database": os.path.exists(DB),
-        "last_update": updated
-    }
-
-
-# ==========================================
-# INICIAR PROCESOS
-# ==========================================
-
-threading.Thread(
-    target=signal_worker,
-    daemon=True
-).start()
-
-threading.Thread(
-    target=settlement_worker,
-    daemon=True
-).start()
+        "workers_started": WORKERS_STARTED,
+        "last_update": state.get("updated",0),
+        "slug": state.get("slug"),
+        "missing": state.get("missing",[]),
+        "live": state.get("live",False)
+    })
 
 
 if __name__ == "__main__":
 
+    start_workers()
+
     app.run(
+
         host="0.0.0.0",
         port=int(os.getenv("PORT",10000)),
-        use_reloader=False
+        use_reloader=False,
+        threaded=True
+
     )
