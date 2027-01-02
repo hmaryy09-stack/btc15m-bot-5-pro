@@ -1,40 +1,36 @@
 from flask import Flask, render_template_string, jsonify
 import requests
+import sqlite3
+import json
 import os
 import time
 import math
-import sqlite3
 import threading
-import re
+import traceback
 
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
 KALSHI = "https://external-api.kalshi.com/trade-api/v2"
+GAMMA = "https://gamma-api.polymarket.com"
+CLOB = "https://clob.polymarket.com"
 KRAKEN = "https://api.kraken.com/0/public"
-COINBASE = "https://api.exchange.coinbase.com/products"
+COINBASE = "https://api.exchange.coinbase.com"
 
 NY = ZoneInfo("America/New_York")
 
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-DB = os.path.join(DATA_DIR, "bot4_pro_v2.db")
-
-LOCK = threading.Lock()
-START_LOCK = threading.Lock()
-CATALOG_LOCK = threading.Lock()
-
-LOCAL = threading.local()
-
-STATES = {}
-CATALOG = []
-CATALOG_TIME = 0
-STARTED = False
+DB = os.path.join(DATA_DIR, "bot4_dual_v30.db")
 
 MARKETS = [
     ("BTC", "Bitcoin", "₿"),
@@ -49,20 +45,25 @@ MARKETS = [
     ("OIL", "WTI Crude Oil", "🛢️")
 ]
 
-ALIASES = {
-    "BTC": ["BITCOIN", "BTC"],
-    "ETH": ["ETHEREUM", "ETH"],
-    "GOLD": ["GOLD", "XAU"],
-    "SOL": ["SOLANA", "SOL"],
-    "XRP": ["XRP"],
-    "DOGE": ["DOGECOIN", "DOGE"],
-    "ZEC": ["ZCASH", "ZEC"],
-    "BNB": ["BNB"],
-    "SILVER": ["SILVER", "XAG"],
-    "OIL": ["WTI", "CRUDE OIL"]
+SERIES = {
+    "BTC": "KXBTC15M",
+    "ETH": "KXETH15M",
+    "SOL": "KXSOL15M",
+    "XRP": "KXXRP15M",
+    "DOGE": "KXDOGE15M",
+    "ZEC": "KXZEC15M",
+    "BNB": "KXBNB15M",
+    "GOLD": "KXGOLD15M",
+    "SILVER": "KXSILVER15M",
+    "OIL": "KXWTI15M"
 }
 
-COMMODITIES = ("GOLD", "SILVER", "OIL")
+LOCAL = threading.local()
+STATE_LOCK = threading.Lock()
+START_LOCK = threading.Lock()
+
+STATES = {}
+STARTED = False
 
 # ==========================================
 # DATABASE
@@ -94,12 +95,12 @@ def init_db():
 
         con.execute("""
         CREATE TABLE IF NOT EXISTS signals (
-            ticker TEXT PRIMARY KEY,
+            id TEXT PRIMARY KEY,
+            platform TEXT,
             asset TEXT,
+            ticker TEXT,
             direction TEXT,
             score REAL,
-            entry REAL,
-            target REAL,
             start INTEGER,
             end INTEGER,
             created INTEGER,
@@ -110,57 +111,54 @@ def init_db():
 
         con.execute("""
         CREATE INDEX IF NOT EXISTS idx_signals
-        ON signals(asset, created, result)
+        ON signals(platform, asset, created)
         """)
 
 
 init_db()
 
 
-def get_signal(ticker):
+def get_signal(platform, ticker):
 
     with db() as con:
 
-        row = con.execute("""
-        SELECT * FROM signals WHERE ticker=?
-        """, (ticker,)).fetchone()
+        row = con.execute(
+            "SELECT * FROM signals WHERE id=?",
+            (platform + ":" + ticker,)
+        ).fetchone()
 
     return dict(row) if row else None
 
 
-def save_signal(
-    ticker, asset, direction,
-    score, entry, target, start, end
-):
-
-    now = int(time.time())
-
-    if not start <= now < end:
-        return None
-
-    if direction not in ("UP", "DOWN"):
-        return None
+def save_signal(platform, asset, ticker,
+                direction, score, start, end):
 
     with db() as con:
 
         con.execute("""
         INSERT OR IGNORE INTO signals (
-            ticker, asset, direction,
-            score, entry, target,
-            start, end, created, result
+            id, platform, asset, ticker,
+            direction, score, start,
+            end, created, result
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
         """, (
-            ticker, asset, direction,
-            score, entry, target,
-            start, end, now
+            platform + ":" + ticker,
+            platform,
+            asset,
+            ticker,
+            direction,
+            score,
+            start,
+            end,
+            int(time.time())
         ))
 
-    return get_signal(ticker)
+    return get_signal(platform, ticker)
 
 
 # ==========================================
-# API
+# API HELPERS
 # ==========================================
 
 def api(url, params=None):
@@ -170,7 +168,7 @@ def api(url, params=None):
         LOCAL.session = requests.Session()
 
         LOCAL.session.headers.update({
-            "User-Agent": "Bot4Pro/2.0",
+            "User-Agent": "Bot4DualPro/3.0",
             "Accept": "application/json"
         })
 
@@ -186,10 +184,7 @@ def api(url, params=None):
 
         return response.json()
 
-    except Exception as e:
-
-        print("API ERROR:", url, str(e), flush=True)
-
+    except Exception:
         return None
 
 
@@ -202,8 +197,21 @@ def number(value):
         return value if math.isfinite(value) else None
 
     except Exception:
-
         return None
+
+
+def parse(value):
+
+    try:
+
+        result = json.loads(value) if isinstance(
+            value, str
+        ) else value
+
+        return result if isinstance(result, list) else []
+
+    except Exception:
+        return []
 
 
 def clamp(value, low, high):
@@ -215,79 +223,45 @@ def timestamp(value):
 
     try:
 
-        if isinstance(value, (int, float)):
-            return int(value)
-
-        return int(
-            datetime.fromisoformat(
-                str(value).replace("Z", "+00:00")
-            ).timestamp()
-        )
+        return int(datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        ).timestamp())
 
     except Exception:
-
         return 0
 
 
 # ==========================================
-# CRYPTO DATA
+# LIVE PRICE AND CANDLES
 # ==========================================
 
 def valid_candles(rows):
 
-    if len(rows) < 25:
-        return False
-
-    now = int(time.time())
-
-    if now - rows[-1]["time"] > 180:
-        return False
-
-    for row in rows:
-
-        if row["time"] + 60 > now:
-            return False
-
-        if not all(
-            math.isfinite(v)
-            for v in row.values()
-        ):
-            return False
-
-        if min(
-            row["open"],
-            row["high"],
-            row["low"],
-            row["close"]
-        ) <= 0:
-            return False
-
-        if row["volume"] < 0:
-            return False
-
-    return True
+    return bool(
+        len(rows) >= 25
+        and 0 <= time.time() - rows[-1]["time"] <= 180
+        and all(
+            all(math.isfinite(v) for v in r.values())
+            and r["close"] > 0
+            and r["open"] > 0
+            and r["high"] >= max(r["open"], r["close"])
+            and r["low"] <= min(r["open"], r["close"])
+            and r["volume"] >= 0
+            for r in rows
+        )
+    )
 
 
 def crypto_data(asset):
 
-    pair = "XBTUSD" if asset == "BTC" else asset+"USD"
+    pair = "XBTUSD" if asset == "BTC" else asset + "USD"
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    raw = api(
+        KRAKEN + "/OHLC",
+        {"pair": pair, "interval": 1}
+    )
 
-        a = pool.submit(
-            api,
-            f"{KRAKEN}/OHLC",
-            {"pair": pair, "interval": 1}
-        )
-
-        b = pool.submit(
-            api,
-            f"{KRAKEN}/Ticker",
-            {"pair": pair}
-        )
-
-        raw = a.result()
-        ticker = b.result()
+    rows = []
 
     try:
 
@@ -296,9 +270,7 @@ def crypto_data(asset):
             if k != "last"
         )
 
-        rows = []
-
-        for x in raw["result"][key][:-1][-80:]:
+        for x in raw["result"][key][:-1][-100:]:
 
             rows.append({
                 "time": int(x[0]),
@@ -309,35 +281,32 @@ def crypto_data(asset):
                 "volume": float(x[6])
             })
 
-        price = number(
-            next(iter(ticker["result"].values()))["c"][0]
-        )
-
-        if valid_candles(rows) and price and price > 0:
-
-            return price, rows, "KRAKEN"
-
     except Exception:
+        rows = []
 
-        pass
+    if valid_candles(rows):
 
-    # COINBASE BACKUP
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-
-        a = pool.submit(
-            api,
-            f"{COINBASE}/{asset}-USD/candles",
-            {"granularity": 60}
+        ticker = api(
+            KRAKEN + "/Ticker",
+            {"pair": pair}
         )
 
-        b = pool.submit(
-            api,
-            f"{COINBASE}/{asset}-USD/ticker"
-        )
+        try:
 
-        raw = a.result()
-        ticker = b.result()
+            price = float(
+                next(iter(ticker["result"].values()))["c"][0]
+            )
+
+            if math.isfinite(price) and price > 0:
+                return price, rows, "Kraken"
+
+        except Exception:
+            pass
+
+    raw = api(
+        COINBASE + "/products/" + asset + "-USD/candles",
+        {"granularity": 60}
+    )
 
     rows = []
 
@@ -347,7 +316,7 @@ def crypto_data(asset):
 
             try:
 
-                if int(x[0])+60 > time.time():
+                if int(x[0]) + 60 > time.time():
                     continue
 
                 rows.append({
@@ -360,209 +329,24 @@ def crypto_data(asset):
                 })
 
             except Exception:
-
                 continue
 
     rows.sort(key=lambda x: x["time"])
-    rows = rows[-80:]
+    rows = rows[-100:]
 
-    price = number((ticker or {}).get("price"))
+    if valid_candles(rows):
 
-    if valid_candles(rows) and price and price > 0:
-
-        return price, rows, "COINBASE"
-
-    return None, [], "UNAVAILABLE"
-
-
-# ==========================================
-# KALSHI SERIES
-# ==========================================
-
-def series_catalog():
-
-    global CATALOG, CATALOG_TIME
-
-    with CATALOG_LOCK:
-
-        if time.time()-CATALOG_TIME < 600:
-            return CATALOG
-
-        data = api(f"{KALSHI}/series")
-
-        if isinstance(data, dict):
-
-            CATALOG = data.get("series", [])
-            CATALOG_TIME = time.time()
-
-        return CATALOG
-
-
-def discover_series(asset):
-
-    override = os.getenv(
-        f"KALSHI_{asset}_SERIES"
-    )
-
-    if override:
-
-        return [override.strip().upper()]
-
-    if asset == "BTC":
-
-        return ["KXBTC15M"]
-
-    candidates = []
-
-    for row in series_catalog():
-
-        ticker = str(row.get("ticker", "")).upper()
-        title = str(row.get("title", "")).upper()
-        frequency = str(row.get("frequency", "")).upper()
-
-        text = ticker+" "+title+" "+frequency
-
-        compact = re.sub(r"[^A-Z0-9]", "", text)
-
-        if "15MIN" not in compact and "15M" not in compact:
-            continue
-
-        for alias in ALIASES[asset]:
-
-            ticker_match = ticker == "KX"+alias+"15M"
-
-            title_match = re.search(
-                r"\b"+re.escape(alias)+r"\b",
-                title
-            )
-
-            if ticker_match or title_match:
-
-                candidates.append(ticker)
-                break
-
-    return list(dict.fromkeys(candidates))
-
-
-def contract_supported(market):
-
-    # Accept only clearly identified above-price
-    # contracts. Avoid assuming YES means UP
-    # for unrelated contract types.
-
-    strike_type = str(
-        market.get("strike_type", "")
-    ).lower()
-
-    target = number(market.get("floor_strike"))
-
-    if strike_type in (
-        "greater",
-        "greater_or_equal"
-    ) and target is not None:
-
-        return True
-
-    return False
-
-
-def market_list(asset):
-
-    items = []
-
-    for series in discover_series(asset):
-
-        data = api(
-            f"{KALSHI}/markets",
-            {
-                "series_ticker": series,
-                "status": "open",
-                "limit": 100
-            }
+        ticker = api(
+            COINBASE + "/products/" + asset + "-USD/ticker"
         )
 
-        if not isinstance(data, dict):
-            continue
+        price = number((ticker or {}).get("price"))
 
-        for market in data.get("markets", []):
+        if price is not None and price > 0:
 
-            if contract_supported(market):
+            return price, rows, "Coinbase"
 
-                items.append(market)
-
-    return items
-
-
-def current_and_next(asset):
-
-    now = int(time.time())
-
-    active = []
-    upcoming = []
-
-    for market in market_list(asset):
-
-        opened = timestamp(market.get("open_time"))
-        end = timestamp(market.get("close_time"))
-
-        if not opened or not end:
-            continue
-
-        start = max(opened, end-900)
-
-        if start <= now < end:
-
-            active.append((end, market))
-
-        elif start > now:
-
-            upcoming.append((start, market))
-
-    active.sort(key=lambda x: x[0])
-    upcoming.sort(key=lambda x: x[0])
-
-    return (
-        active[0][1] if active else None,
-        upcoming[0][1] if upcoming else None
-    )
-
-
-def quote_field(market, field):
-
-    value = number(
-        market.get(field+"_dollars")
-    )
-
-    if value is not None:
-
-        return value if 0 <= value <= 1 else None
-
-    value = number(market.get(field))
-
-    if value is not None and 0 <= value <= 100:
-
-        return value/100
-
-    return None
-
-
-def market_quote(market):
-
-    bid = quote_field(market, "yes_bid")
-    ask = quote_field(market, "yes_ask")
-
-    if (
-        bid is not None
-        and ask is not None
-        and 0 <= bid <= ask <= 1
-        and ask > 0
-    ):
-
-        return (bid+ask)/2, "MIDPOINT"
-
-    last = quote_field(market, "last_price")
-
-    return last, "LAST PRICE"
+    return None, [], "Unavailable"
 
 
 # ==========================================
@@ -571,13 +355,12 @@ def market_quote(market):
 
 def ema(values, period):
 
-    result = sum(values[:period])/period
-
-    k = 2/(period+1)
+    result = sum(values[:period]) / period
+    k = 2 / (period + 1)
 
     for value in values[period:]:
 
-        result = value*k + result*(1-k)
+        result = value * k + result * (1 - k)
 
     return result
 
@@ -585,11 +368,12 @@ def ema(values, period):
 def rsi(values, period=14):
 
     changes = [
-        b-a for a,b in zip(values[:-1], values[1:])
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
     ][-period:]
 
-    gain = sum(max(x,0) for x in changes)/period
-    loss = sum(max(-x,0) for x in changes)/period
+    gain = sum(max(x, 0) for x in changes) / period
+    loss = sum(max(-x, 0) for x in changes) / period
 
     if gain == 0 and loss == 0:
         return 50
@@ -597,10 +381,47 @@ def rsi(values, period=14):
     if loss == 0:
         return 100
 
-    return 100-100/(1+gain/loss)
+    return 100 - 100 / (1 + gain / loss)
 
 
-def indicators(rows):
+def direction(value):
+
+    if value is None:
+        return None
+
+    if value > 50:
+        return "UP"
+
+    if value < 50:
+        return "DOWN"
+
+    return "NEUTRAL"
+
+
+def strength(value):
+
+    if value is None:
+        return "UNAVAILABLE"
+
+    distance = abs(value - 50)
+
+    if distance >= 25:
+        return "VERY STRONG"
+
+    if distance >= 15:
+        return "STRONG"
+
+    if distance >= 5:
+        return "MODERATE"
+
+    return "WEAK"
+
+
+# ==========================================
+# RADAR 1 - TECHNICAL
+# ==========================================
+
+def technical_radar(rows):
 
     if not valid_candles(rows):
         return None
@@ -609,451 +430,755 @@ def indicators(rows):
 
     fast = ema(values, 5)
     slow = ema(values, 13)
+    long = ema(values, 21)
 
     rv = rsi(values)
 
     momentum = (
-        values[-1]/values[-6]-1
-    )*100
-
-    gap = (fast-slow)/slow*100
-
-    technical = (
-        math.tanh(gap/.10)*.40
-        + math.tanh((rv-50)/18)*.30
-        + math.tanh(momentum/.20)*.30
+        (values[-1] - values[-6])
+        / values[-6] * 100
     )
 
-    up = clamp(50+technical*45,5,95)
+    gap = (fast - slow) / slow * 100
+    long_gap = (slow - long) / long * 100
+
+    weighted = (
+        math.tanh(gap / 0.10) * 0.35
+        + math.tanh((rv - 50) / 18) * 0.25
+        + math.tanh(momentum / 0.18) * 0.25
+        + math.tanh(long_gap / 0.15) * 0.15
+    )
+
+    up = round(clamp(50 + weighted * 45, 5, 95), 1)
 
     return {
-        "up": round(up,1),
-        "down": round(100-up,1),
+        "up": up,
+        "down": round(100 - up, 1),
+        "direction": direction(up),
+        "strength": strength(up),
         "ema": (
             "BULLISH" if fast > slow
             else "BEARISH" if fast < slow
             else "NEUTRAL"
         ),
-        "rsi": round(rv,1),
-        "momentum": round(momentum,3)
+        "rsi": round(rv, 1),
+        "momentum": round(momentum, 3),
+        "votes": [
+            "UP" if fast > slow else
+            "DOWN" if fast < slow else "NEUTRAL",
+
+            "UP" if rv > 50 else
+            "DOWN" if rv < 50 else "NEUTRAL",
+
+            "UP" if momentum > 0 else
+            "DOWN" if momentum < 0 else "NEUTRAL"
+        ]
     }
 
 
 # ==========================================
-# MODEL
+# RADAR 2 - MARKET PRESSURE
 # ==========================================
 
-def model(price, target, quote, technical):
+def pressure_radar(rows):
 
-    if price is None or target is None or target <= 0:
+    if not valid_candles(rows):
         return None
 
-    distance = (price-target)/target
+    buy = 0
+    sell = 0
 
-    strike_score = (
-        50+math.tanh(distance*300)*42
+    for row in rows[-8:]:
+
+        spread = row["high"] - row["low"]
+
+        position = (
+            clamp(
+                (row["close"] - row["low"]) / spread,
+                0, 1
+            )
+            if spread > 0 else 0.5
+        )
+
+        buy += row["volume"] * position
+        sell += row["volume"] * (1 - position)
+
+    total = buy + sell
+
+    if total <= 0:
+        return None
+
+    up = round(buy / total * 100, 1)
+
+    values = [r["close"] for r in rows]
+
+    last = (values[-1] / values[-2] - 1) * 100
+    previous = (values[-2] / values[-3] - 1) * 100
+
+    acceleration = round(
+        clamp((last - previous) * 500, -100, 100),
+        1
     )
 
-    parts = [(strike_score,.55)]
+    volumes = [r["volume"] for r in rows[-21:-1]]
+
+    average = sum(volumes) / len(volumes)
+
+    relative = (
+        round(rows[-1]["volume"] / average, 2)
+        if average > 0 else None
+    )
+
+    return {
+        "up": up,
+        "down": round(100 - up, 1),
+        "direction": direction(up),
+        "strength": strength(up),
+        "acceleration": acceleration,
+        "volume": relative
+    }
+
+
+# ==========================================
+# RADAR 3 - CONTRACT SENTIMENT
+# ==========================================
+
+def sentiment(up, down, source):
+
+    if up is None or down is None:
+        return None
+
+    if not 0 <= up <= 1 or not 0 <= down <= 1:
+        return None
+
+    if up + down <= 0:
+        return None
+
+    value = round(up / (up + down) * 100, 1)
+
+    return {
+        "up": value,
+        "down": round(100 - value, 1),
+        "direction": direction(value),
+        "strength": strength(value),
+        "source": source
+    }
+
+
+def combined(technical, pressure, market):
+
+    parts = []
 
     if technical:
+        parts.append((technical["up"], 0.45))
 
-        parts.append((technical["up"],.25))
+    if pressure:
+        parts.append((pressure["up"], 0.25))
 
-    if quote is not None:
+    if market:
+        parts.append((market["up"], 0.30))
 
-        parts.append((quote*100,.20))
-
-    weight = sum(w for _,w in parts)
-
-    up = sum(v*w for v,w in parts)/weight
-
-    up = clamp(up,8,92)
-
-    direction = (
-        "UP" if up > 50
-        else "DOWN" if up < 50
-        else None
-    )
-
-    return {
-        "direction": direction,
-        "up": round(up,1),
-        "down": round(100-up,1),
-        "score": round(max(up,100-up),1)
-    }
-
-
-# ==========================================
-# DOJI AND CANDLES
-# ==========================================
-
-def candle_type(row):
-
-    spread = row["high"]-row["low"]
-
-    body = abs(row["close"]-row["open"])
-
-    if spread <= 0 or body/spread <= .10:
-        return "DOJI"
-
-    return (
-        "BULLISH"
-        if row["close"] > row["open"]
-        else "BEARISH"
-    )
-
-
-def candle_summary(rows):
-
-    if len(rows) < 10:
+    if not parts:
         return None
 
-    types = [
-        candle_type(row)
-        for row in rows[-10:]
-    ]
-
-    last = rows[-1]
-
-    spread = last["high"]-last["low"]
-
-    name = "NO DOJI"
-
-    if candle_type(last) == "DOJI":
-
-        name = "CLASSIC DOJI"
-
-        if spread > 0:
-
-            upper = (
-                last["high"]
-                - max(last["open"],last["close"])
-            )/spread
-
-            lower = (
-                min(last["open"],last["close"])
-                - last["low"]
-            )/spread
-
-            if lower >= .65:
-
-                name = "DRAGONFLY DOJI"
-
-            elif upper >= .65:
-
-                name = "GRAVESTONE DOJI"
+    up = round(
+        sum(v * w for v, w in parts)
+        / sum(w for _, w in parts),
+        1
+    )
 
     return {
-        "bullish": types.count("BULLISH"),
-        "bearish": types.count("BEARISH"),
-        "doji": types.count("DOJI"),
-        "name": name
+        "up": up,
+        "down": round(100 - up, 1),
+        "direction": direction(up),
+        "score": round(max(up, 100 - up), 1)
     }
 
 
 # ==========================================
-# MARKET STATE
+# DOJI AND LAST 10 CANDLES
 # ==========================================
 
-def publish(asset, state):
+def is_doji(row):
+
+    spread = row["high"] - row["low"]
+
+    if spread <= 0:
+        return True
+
+    return abs(
+        row["close"] - row["open"]
+    ) / spread <= 0.12
+
+
+def candle_counts(rows):
+
+    result = {
+        "bullish": 0,
+        "bearish": 0,
+        "doji": 0
+    }
+
+    for row in rows[-10:]:
+
+        if is_doji(row):
+            result["doji"] += 1
+
+        elif row["close"] > row["open"]:
+            result["bullish"] += 1
+
+        else:
+            result["bearish"] += 1
+
+    return result
+
+
+def detect_doji(rows):
+
+    if not rows:
+        return {"name": "NO DATA", "color": "yellow"}
+
+    row = rows[-1]
+
+    spread = row["high"] - row["low"]
+
+    if spread <= 0:
+
+        return {
+            "name": "FLAT CANDLE",
+            "color": "yellow"
+        }
+
+    body = abs(row["close"] - row["open"]) / spread
+
+    upper = (
+        row["high"] - max(row["open"], row["close"])
+    ) / spread
+
+    lower = (
+        min(row["open"], row["close"]) - row["low"]
+    ) / spread
+
+    if body > 0.12:
+        name = "NO DOJI"
+        color = "muted"
+
+    elif lower >= 0.65:
+        name = "DRAGONFLY DOJI"
+        color = "up"
+
+    elif upper >= 0.65:
+        name = "GRAVESTONE DOJI"
+        color = "down"
+
+    else:
+        name = "CLASSIC DOJI"
+        color = "yellow"
+
+    return {
+        "name": name,
+        "color": color,
+        "body": round(body * 100, 1),
+        "upper": round(upper * 100, 1),
+        "lower": round(lower * 100, 1)
+    }
+
+
+# ==========================================
+# POLYMARKET BTC 5M
+# ==========================================
+
+def poly_slug():
+
+    start = int(time.time()) // 300 * 300
+
+    return "btc-updown-5m-" + str(start)
+
+
+def poly_market(slug):
+
+    result = api(GAMMA + "/markets/slug/" + slug)
+
+    return result if isinstance(result, dict) else None
+
+
+def midpoint(token):
+
+    if not token:
+        return None
+
+    result = api(
+        CLOB + "/midpoint",
+        {"token_id": token}
+    )
+
+    return number((result or {}).get("mid"))
+
+
+def poly_prices(market):
+
+    if not market:
+        return None
+
+    outcomes = parse(market.get("outcomes"))
+    ids = parse(market.get("clobTokenIds"))
+
+    tokens = {
+        str(name).lower(): str(token)
+        for name, token in zip(outcomes, ids)
+    }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        a = pool.submit(midpoint, tokens.get("up"))
+        b = pool.submit(midpoint, tokens.get("down"))
+
+        up = a.result()
+        down = b.result()
+
+    radar = sentiment(up, down, "CLOB MIDPOINT")
+
+    if radar:
+        return radar
+
+    prices = parse(market.get("outcomePrices"))
+
+    values = {
+        str(name).lower(): number(price)
+        for name, price in zip(outcomes, prices)
+    }
+
+    return sentiment(
+        values.get("up"),
+        values.get("down"),
+        "GAMMA REFERENCE"
+    )
+
+
+# ==========================================
+# KALSHI 15M
+# ==========================================
+
+def kalshi_target(market):
+
+    if not market:
+        return None
+
+    return number(market.get("floor_strike"))
+
+
+def valid_kalshi_contract(market):
+
+    if not market:
+        return False
+
+    strike_type = str(
+        market.get("strike_type", "")
+    ).lower()
+
+    # Only accept upward threshold contracts.
+    # YES must correspond to UP.
+
+    return (
+        strike_type in ("greater", "greater_or_equal")
+        and kalshi_target(market) is not None
+    )
+
+
+def kalshi_markets(asset):
+
+    series = os.getenv(
+        "KALSHI_" + asset + "_SERIES",
+        SERIES[asset]
+    )
+
+    data = api(
+        KALSHI + "/markets",
+        {
+            "series_ticker": series,
+            "status": "open",
+            "limit": 100
+        }
+    )
+
+    if not isinstance(data, dict):
+        return []
+
+    return data.get("markets", [])
+
+
+def active_market(asset):
+
+    now = int(time.time())
+
+    candidates = []
+
+    for market in kalshi_markets(asset):
+
+        end = timestamp(market.get("close_time", ""))
+        opened = timestamp(market.get("open_time", ""))
+
+        start = max(opened, end - 900)
+
+        if (
+            start <= now < end
+            and valid_kalshi_contract(market)
+        ):
+
+            candidates.append((end, market))
+
+    candidates.sort(key=lambda x: x[0])
+
+    return candidates[0][1] if candidates else None
+
+
+def kalshi_sentiment(market):
+
+    if not market:
+        return None
+
+    bid = number(market.get("yes_bid_dollars"))
+    ask = number(market.get("yes_ask_dollars"))
+
+    if bid is None:
+
+        old = number(market.get("yes_bid"))
+        bid = old / 100 if old is not None else None
+
+    if ask is None:
+
+        old = number(market.get("yes_ask"))
+        ask = old / 100 if old is not None else None
+
+    if (
+        bid is not None
+        and ask is not None
+        and 0 <= bid <= ask <= 1
+    ):
+
+        up = (bid + ask) / 2
+
+        return sentiment(up, 1 - up, "MIDPOINT")
+
+    up = number(market.get("last_price_dollars"))
+
+    if up is None:
+
+        old = number(market.get("last_price"))
+        up = old / 100 if old is not None else None
+
+    if up is None:
+        return None
+
+    return sentiment(up, 1 - up, "LAST PRICE")
+
+
+# ==========================================
+# SIGNAL MANAGEMENT
+# ==========================================
+
+def publish(key, state):
 
     state["updated"] = int(time.time())
 
-    with LOCK:
+    with STATE_LOCK:
+        STATES[key] = state
 
-        STATES[asset] = state
+
+def make_state(
+    platform, asset, name, ticker,
+    start, end, price, target,
+    rows, source, market, available
+):
+
+    technical = technical_radar(rows)
+    pressure = pressure_radar(rows)
+
+    analysis = combined(
+        technical,
+        pressure,
+        market
+    )
+
+    locked = get_signal(platform, ticker)
+
+    commodity = asset in ("GOLD", "SILVER", "OIL")
+
+    complete = bool(
+        available
+        and market
+        and (
+            commodity
+            or (
+                technical
+                and pressure
+                and price is not None
+            )
+        )
+    )
+
+    if (
+        complete
+        and analysis
+        and analysis["direction"] in ("UP", "DOWN")
+        and start <= time.time() < end
+        and not locked
+    ):
+
+        locked = save_signal(
+            platform,
+            asset,
+            ticker,
+            analysis["direction"],
+            analysis["score"],
+            start,
+            end
+        )
+
+    signal = locked["direction"] if locked else None
+
+    support = None
+
+    if analysis and signal:
+
+        support = (
+            analysis["up"]
+            if signal == "UP"
+            else analysis["down"]
+        )
+
+    confirmations = (
+        technical["votes"].count(signal)
+        if technical and signal else None
+    )
+
+    divergence = bool(
+        signal
+        and market
+        and market["direction"] in ("UP", "DOWN")
+        and market["direction"] != signal
+    )
+
+    projected = None
+    move = None
+
+    if price is not None and price > 0:
+
+        if technical:
+
+            remaining = max(0, end - time.time())
+
+            projected = price * (
+                1 + technical["momentum"]
+                / 100 * remaining / 300
+            )
+
+        if target is not None:
+
+            move = (target - price) / price * 100
+
+    return {
+        "platform": platform,
+        "asset": asset,
+        "name": name,
+        "ticker": ticker,
+        "start": start,
+        "end": end,
+        "price": price,
+        "target": target,
+        "direction": signal,
+        "score": locked["score"] if locked else None,
+        "support": support,
+        "locked": bool(locked),
+        "confirmations": confirmations,
+        "divergence": divergence,
+        "technical": technical,
+        "pressure": pressure,
+        "market": market,
+        "analysis": analysis,
+        "candles": rows[-35:],
+        "counts": candle_counts(rows),
+        "doji": detect_doji(rows),
+        "source": source,
+        "projected": projected,
+        "move": move,
+        "live": complete,
+        "mode": (
+            "MARKET SENTIMENT"
+            if complete and commodity
+            else "SIGNAL LOCKED"
+            if locked
+            else "UPDATING"
+        )
+    }
 
 
-def update_market(asset, name):
+# ==========================================
+# POLYMARKET WORKER
+# ==========================================
 
-    market, next_market = current_and_next(asset)
+def update_poly():
+
+    slug = poly_slug()
+
+    start = int(slug.split("-")[-1])
+    end = start + 300
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        a = pool.submit(crypto_data, "BTC")
+        b = pool.submit(poly_market, slug)
+
+        price, rows, source = a.result()
+        market = b.result()
+
+    radar = poly_prices(market)
+
+    if slug != poly_slug():
+        return
+
+    available = bool(
+        market
+        and market.get("closed") is not True
+        and market.get("active") is not False
+        and market.get("acceptingOrders") is not False
+    )
+
+    state = make_state(
+        "POLYMARKET",
+        "BTC",
+        "Bitcoin",
+        slug,
+        start,
+        end,
+        price,
+        None,
+        rows,
+        source,
+        radar,
+        available
+    )
+
+    publish("POLY", state)
+
+
+# ==========================================
+# KALSHI WORKERS
+# ==========================================
+
+def update_kalshi(asset, name):
+
+    market = active_market(asset)
 
     if not market:
 
         publish(asset, {
             "name": name,
-            "status": "MARKET UNAVAILABLE",
+            "asset": asset,
             "direction": None,
+            "end": 0,
             "live": False,
-            "end": 0
+            "locked": False,
+            "mode": "MARKET UNAVAILABLE"
         })
 
         return
 
-    ticker = market["ticker"]
+    commodity = asset in ("GOLD", "SILVER", "OIL")
 
-    end = timestamp(market.get("close_time"))
+    price, rows, source = (
+        (None, [], "Kalshi")
+        if commodity
+        else crypto_data(asset)
+    )
+
+    end = timestamp(market.get("close_time", ""))
 
     start = max(
-        timestamp(market.get("open_time")),
-        end-900
+        timestamp(market.get("open_time", "")),
+        end - 900
     )
 
-    target = number(market.get("floor_strike"))
-
-    quote, quote_source = market_quote(market)
-
-    price = None
-    rows = []
-    technical = None
-    source = "KALSHI"
-
-    if asset in COMMODITIES:
-
-        analysis = None
-
-        if quote is not None:
-
-            up = quote*100
-
-            analysis = {
-                "direction": (
-                    "UP" if up > 50
-                    else "DOWN" if up < 50
-                    else None
-                ),
-                "up": round(up,1),
-                "down": round(100-up,1),
-                "score": round(max(up,100-up),1)
-            }
-
-    else:
-
-        price, rows, source = crypto_data(asset)
-
-        technical = indicators(rows)
-
-        analysis = model(
-            price,
-            target,
-            quote,
-            technical
-        )
-
-    if int(time.time()) >= end:
-        return
-
-    locked = get_signal(ticker)
-
-    complete = bool(
-        analysis
-        and analysis["direction"]
-        and quote is not None
-        and (
-            asset in COMMODITIES
-            or (
-                price is not None
-                and technical is not None
-            )
-        )
+    state = make_state(
+        "KALSHI",
+        asset,
+        name,
+        market["ticker"],
+        start,
+        end,
+        price,
+        kalshi_target(market),
+        rows,
+        source,
+        kalshi_sentiment(market),
+        True
     )
 
-    if not locked and complete:
-
-        locked = save_signal(
-            ticker,
-            asset,
-            analysis["direction"],
-            analysis["score"],
-            price,
-            target,
-            start,
-            end
-        )
-
-    direction = locked["direction"] if locked else None
-
-    support = None
-
-    if analysis and direction:
-
-        support = (
-            analysis["up"]
-            if direction == "UP"
-            else analysis["down"]
-        )
-
-    market_direction = None
-
-    if quote is not None:
-
-        market_direction = (
-            "UP" if quote > .5
-            else "DOWN" if quote < .5
-            else "NEUTRAL"
-        )
-
-    divergence = bool(
-        direction
-        and market_direction in ("UP","DOWN")
-        and direction != market_direction
-    )
-
-    confirmations = None
-
-    if (
-        direction
-        and price is not None
-        and target is not None
-        and target > 0
-    ):
-
-        a = (
-            price >= target
-            if direction == "UP"
-            else price < target
-        )
-
-        b = market_direction == direction
-
-        c = abs(price-target)/target >= .0005
-
-        confirmations = int(a)+int(b)+int(c)
-
-    quality = "UNAVAILABLE"
-
-    if confirmations is not None:
-
-        quality = (
-            "DIVERGENCE" if divergence
-            else "STRONG" if confirmations == 3
-            else "MODERATE" if confirmations == 2
-            else "WEAK"
-        )
-
-    remaining = max(0,end-int(time.time()))
-
-    projected = None
-    rate = None
-    required = None
-
-    if (
-        price is not None
-        and target is not None
-        and target > 0
-        and len(rows) >= 6
-    ):
-
-        rate = (
-            rows[-1]["close"]/rows[-6]["close"]-1
-        )*100
-
-        projected = price*(
-            1+(rate/100)*(remaining/300)
-        )
-
-        required = (target-price)/price*100
-
-    preview = None
-
-    if next_market and price is not None:
-
-        next_target = number(
-            next_market.get("floor_strike")
-        )
-
-        next_quote,_ = market_quote(next_market)
-
-        preview = model(
-            price,
-            next_target,
-            next_quote,
-            technical
-        )
-
-    publish(asset, {
-
-        "name": name,
-        "ticker": ticker,
-        "title": market.get("title",name),
-
-        "start": start,
-        "end": end,
-
-        "price": price,
-        "target": target,
-
-        "direction": direction,
-
-        "score": (
-            locked["score"] if locked else None
-        ),
-
-        "support": support,
-        "locked": bool(locked),
-
-        "market_up": (
-            round(quote*100,1)
-            if quote is not None else None
-        ),
-
-        "market_down": (
-            round((1-quote)*100,1)
-            if quote is not None else None
-        ),
-
-        "market_direction": market_direction,
-
-        "quote_source": quote_source,
-
-        "divergence": divergence,
-        "confirmations": confirmations,
-        "quality": quality,
-
-        "projected": projected,
-        "rate": rate,
-        "required": required,
-
-        "technical": technical,
-        "analysis": analysis,
-
-        "candles": rows[-35:],
-        "candle_summary": candle_summary(rows),
-
-        "preview": preview,
-        "source": source,
-
-        "live": complete,
-
-        "status": (
-            "MARKET SENTIMENT"
-            if complete and asset in COMMODITIES
-            else "LIVE CONTRACT"
-            if complete
-            else "UPDATING DATA"
-        )
-
-    })
+    publish(asset, state)
 
 
 # ==========================================
-# OFFICIAL SETTLEMENT
+# OFFICIAL RESULTS
 # ==========================================
 
-def settle(ticker):
+def settle_poly(ticker):
 
-    data = api(
-        f"{KALSHI}/markets/{ticker}"
-    )
+    market = poly_market(ticker)
 
-    if not isinstance(data,dict):
+    if not market:
         return None
 
-    market = data.get("market",{})
-
-    if not contract_supported(market):
+    if market.get("closed") is not True:
         return None
 
-    if market.get("status") not in (
-        "settled","finalized"
-    ):
+    resolution = str(
+        market.get("umaResolutionStatus") or ""
+    ).lower()
 
+    if resolution and resolution != "resolved":
+        return None
+
+    outcomes = parse(market.get("outcomes"))
+
+    prices = [
+        number(x)
+        for x in parse(market.get("outcomePrices"))
+    ]
+
+    if len(outcomes) != 2 or len(prices) != 2:
+        return None
+
+    if any(x is None for x in prices):
+        return None
+
+    if sorted(prices) != [0.0, 1.0]:
         return None
 
     result = str(
-        market.get("result","")
-    ).lower()
+        outcomes[prices.index(1.0)]
+    ).upper()
+
+    return result if result in ("UP", "DOWN") else None
+
+
+def settle_kalshi(ticker):
+
+    data = api(KALSHI + "/markets/" + ticker)
+
+    if not isinstance(data, dict):
+        return None
+
+    market = data.get("market", {})
+
+    if not valid_kalshi_contract(market):
+        return None
+
+    status = str(market.get("status", "")).lower()
+
+    if status not in ("settled", "finalized"):
+        return None
+
+    result = str(market.get("result", "")).lower()
 
     if result == "yes":
         return "UP"
@@ -1064,111 +1189,118 @@ def settle(ticker):
     return None
 
 
-def settle_row(row):
-
-    winner = settle(row["ticker"])
-
-    if winner is None:
-        return
-
-    result = (
-        "WIN"
-        if winner == row["direction"]
-        else "LOSS"
-    )
-
-    with db() as con:
-
-        con.execute("""
-        UPDATE signals
-        SET result=?, resolved=?
-        WHERE ticker=? AND result='PENDING'
-        """,(
-            result,
-            int(time.time()),
-            row["ticker"]
-        ))
-
-
 def settlement_worker():
 
-    cursor = 0
+    retry = {}
 
     while True:
 
         try:
+
+            now = int(time.time())
 
             with db() as con:
 
                 rows = con.execute("""
                 SELECT * FROM signals
                 WHERE result='PENDING'
-                AND end<=?
+                AND end <= ?
                 ORDER BY end ASC
-                """,(
-                    int(time.time()),
-                )).fetchall()
+                """, (now,)).fetchall()
 
-            if rows:
+            active = {r["id"] for r in rows}
 
-                cursor = cursor % len(rows)
+            retry = {
+                k: v for k, v in retry.items()
+                if k in active
+            }
 
-                ordered = rows[cursor:]+rows[:cursor]
+            due = [
+                dict(row) for row in rows
+                if retry.get(row["id"], 0) <= now
+            ][:30]
 
-                batch = ordered[:20]
+            def resolve(row):
 
-                with ThreadPoolExecutor(
-                    max_workers=5
-                ) as pool:
+                actual = (
+                    settle_poly(row["ticker"])
+                    if row["platform"] == "POLYMARKET"
+                    else settle_kalshi(row["ticker"])
+                )
 
-                    list(pool.map(
-                        settle_row,
-                        [dict(x) for x in batch]
-                    ))
+                return row, actual
 
-                cursor += len(batch)
+            with ThreadPoolExecutor(max_workers=4) as pool:
 
-        except Exception as e:
+                for row, actual in pool.map(resolve, due):
 
-            print("SETTLEMENT:",e,flush=True)
+                    if actual:
 
-        time.sleep(20)
+                        result = (
+                            "WIN"
+                            if actual == row["direction"]
+                            else "LOSS"
+                        )
+
+                        with db() as con:
+
+                            con.execute("""
+                            UPDATE signals
+                            SET result=?, resolved=?
+                            WHERE id=? AND result='PENDING'
+                            """, (
+                                result,
+                                int(time.time()),
+                                row["id"]
+                            ))
+
+                    else:
+
+                        retry[row["id"]] = int(time.time()) + 45
+
+        except Exception:
+
+            traceback.print_exc()
+
+        time.sleep(15)
 
 
 # ==========================================
-# STATISTICS
+# 24 HOUR STATISTICS
 # ==========================================
 
-def stats(asset="BTC"):
+def statistics(platform, asset):
 
-    cutoff = int(time.time())-86400
+    cutoff = int(time.time()) - 86400
 
     with db() as con:
 
         rows = con.execute("""
-        SELECT result,COUNT(*) AS n
+        SELECT result, COUNT(*) AS n
         FROM signals
-        WHERE asset=? AND created>=?
+        WHERE platform=? AND asset=?
+        AND created>=?
         GROUP BY result
-        """,(asset,cutoff)).fetchall()
+        """, (platform, asset, cutoff)).fetchall()
 
         recent = con.execute("""
-        SELECT * FROM signals
-        WHERE asset=?
+        SELECT direction, score, result, created
+        FROM signals
+        WHERE platform=? AND asset=?
         ORDER BY created DESC
         LIMIT 10
-        """,(asset,)).fetchall()
+        """, (platform, asset)).fetchall()
 
     counts = {
-        row["result"]:row["n"]
+        row["result"]: row["n"]
         for row in rows
     }
 
-    wins = counts.get("WIN",0)
-    losses = counts.get("LOSS",0)
-    pending = counts.get("PENDING",0)
+    wins = counts.get("WIN", 0)
+    losses = counts.get("LOSS", 0)
+    pending = counts.get("PENDING", 0)
 
-    total = wins+losses
+    total = wins + losses
 
     history = []
 
@@ -1177,7 +1309,7 @@ def stats(asset="BTC"):
         item = dict(row)
 
         item["hour"] = datetime.fromtimestamp(
-            item["created"],NY
+            item["created"], NY
         ).strftime("%I:%M %p")
 
         history.append(item)
@@ -1188,10 +1320,10 @@ def stats(asset="BTC"):
         "pending": pending,
         "total": total,
         "accuracy": (
-            round(wins/total*100,1)
+            round(wins / total * 100, 1)
             if total else None
         ),
-        "history": history
+        "recent": history
     }
 
 
@@ -1199,25 +1331,21 @@ def stats(asset="BTC"):
 # BACKGROUND WORKERS
 # ==========================================
 
-def worker(asset,name):
-
-    interval = 5 if asset == "BTC" else 15
+def worker(function, interval, *args):
 
     while True:
 
         started = time.monotonic()
 
         try:
+            function(*args)
 
-            update_market(asset,name)
+        except Exception:
+            traceback.print_exc()
 
-        except Exception as e:
+        elapsed = time.monotonic() - started
 
-            print(asset,str(e),flush=True)
-
-        elapsed = time.monotonic()-started
-
-        time.sleep(max(1,interval-elapsed))
+        time.sleep(max(1, interval - elapsed))
 
 
 def start_workers():
@@ -1231,11 +1359,22 @@ def start_workers():
 
         STARTED = True
 
-        for asset,name,icon in MARKETS:
+        threading.Thread(
+            target=worker,
+            args=(update_poly, 5),
+            daemon=True
+        ).start()
+
+        for asset, name, icon in MARKETS:
 
             threading.Thread(
                 target=worker,
-                args=(asset,name),
+                args=(
+                    update_kalshi,
+                    5 if asset == "BTC" else 15,
+                    asset,
+                    name
+                ),
                 daemon=True
             ).start()
 
@@ -1244,14 +1383,14 @@ def start_workers():
             daemon=True
         ).start()
 
-        print("BOT 4 PRO V2.0 STARTED",flush=True)
+        print("BOT 4 PRO V3.0 STARTED", flush=True)
 
 
 # ==========================================
 # NEON DASHBOARD
 # ==========================================
 
-HTML = r"""
+HTML = """
 <!DOCTYPE html>
 <html lang="en">
 
@@ -1262,47 +1401,43 @@ HTML = r"""
 <meta name="viewport"
 content="width=device-width,initial-scale=1">
 
-<title>BOT 4 PRO V2.0</title>
+<title>BOT 4 PRO V3.0</title>
 
 <style>
 
 :root{
---g:#22ff9a;
---r:#ff3f78;
---p:#9d5cff;
---b:#36cfff;
---y:#ffd65a;
---muted:#a8a1c5;
+--green:#22ff9a;
+--red:#ff3974;
+--purple:#a15cff;
+--yellow:#ffd45c;
+--muted:#aaa2c7;
+--blue:#35d1ff;
 }
 
 *{box-sizing:border-box}
 
 body{
 margin:0;
-color:#f8f7ff;
+color:#f8f6ff;
 font-family:Arial,sans-serif;
 background:radial-gradient(
-circle at top,#24104d,#05030d 65%
+ellipse at top,#28104c,#05030d 70%
 );
-background-attachment:fixed;
 }
 
 .wrap{
 width:min(850px,calc(100% - 14px));
 margin:auto;
-padding:12px 0 25px;
+padding:10px 0 30px;
 }
 
 .card{
-background:linear-gradient(
-145deg,#100a26,#080615
-);
-border:1px solid #543092;
+background:linear-gradient(145deg,#130c28,#090715);
+border:1px solid #7042ad;
 border-radius:17px;
-padding:14px;
-margin-bottom:10px;
-box-shadow:0 0 20px #6d2cff22;
-min-width:0;
+padding:15px;
+margin-bottom:12px;
+box-shadow:0 0 20px #8b4ae015;
 }
 
 .header{
@@ -1313,7 +1448,7 @@ gap:10px;
 }
 
 .brand{
-font-size:24px;
+font-size:25px;
 font-weight:950;
 }
 
@@ -1324,184 +1459,179 @@ line-height:1.6;
 }
 
 .label{
-font-size:12px;
+font-size:14px;
 font-weight:900;
-color:#c9b5ef;
+color:#cbb6ee;
 letter-spacing:.7px;
+margin-bottom:13px;
+}
+
+.up{color:var(--green)}
+.down{color:var(--red)}
+.yellow{color:var(--yellow)}
+.purple{color:var(--purple)}
+.blue{color:var(--blue)}
+.muted{color:var(--muted)}
+.center{text-align:center}
+
+.section{
+text-align:center;
+font-size:22px;
+font-weight:950;
+padding:20px 8px;
+border-radius:17px;
+border:1px solid #8149cb;
+background:#100a20;
 margin-bottom:12px;
 }
 
-.up{color:var(--g)}
-.down{color:var(--r)}
-.purple{color:var(--p)}
-.yellow{color:var(--y)}
+.poly-section{
+border-color:#35a8dd;
+color:#65d8ff;
+background:linear-gradient(145deg,#09263d,#09091b);
+}
 
-.center{text-align:center}
-
-.grid2,.grid3,.grid4{
+.grid2,.grid3,.grid4,.markets{
 display:grid;
 gap:8px;
 }
 
-.grid2{
-grid-template-columns:repeat(2,minmax(0,1fr));
-}
+.grid2{grid-template-columns:1fr 1fr}
 
-.grid3{
-grid-template-columns:repeat(3,minmax(0,1fr));
+.grid3,.markets{
+grid-template-columns:repeat(3,minmax(0,1fr))
 }
 
 .grid4{
-grid-template-columns:repeat(4,minmax(0,1fr));
-}
-
-.market-grid{
-display:grid;
-grid-template-columns:repeat(3,minmax(0,1fr));
-gap:8px;
-margin-bottom:12px;
-}
-
-.market{
-text-align:center;
-background:linear-gradient(
-145deg,#1a1032,#0a0718
-);
-border:1px solid #7545b5;
-border-radius:15px;
-padding:14px 4px;
-min-height:165px;
-box-shadow:0 0 14px #9855df22;
-}
-
-.icon{
-font-size:34px;
-margin-bottom:9px;
-}
-
-.market-name{
-font-size:12px;
-font-weight:900;
-color:#d5b5ff;
-}
-
-.market-signal{
-font-size:23px;
-font-weight:950;
-margin:12px 0 6px;
-text-shadow:0 0 15px currentColor;
-}
-
-.market-score{
-font-size:17px;
-font-weight:900;
-}
-
-.signal{
-display:flex;
-justify-content:space-between;
-align-items:center;
-gap:8px;
-}
-
-.direction{
-font-size:48px;
-font-weight:950;
-text-shadow:0 0 18px currentColor;
-}
-
-.score{
-font-size:43px;
-font-weight:950;
+grid-template-columns:repeat(4,minmax(0,1fr))
 }
 
 .metric{
-background:#090718;
-border:1px solid #392660;
+background:#0a0818;
+border:1px solid #49316d;
 border-radius:12px;
-padding:11px;
+padding:12px;
 min-width:0;
 }
 
 .value{
 font-size:21px;
 font-weight:950;
-margin-top:6px;
+margin-top:7px;
 overflow-wrap:anywhere;
 }
 
-.bars{
+.direction{
+font-size:43px;
+font-weight:950;
+text-shadow:0 0 18px currentColor;
+}
+
+.score{
+font-size:37px;
+font-weight:950;
+}
+
+.market-card{
+text-align:center;
+padding:18px 5px;
+border:1px solid #8150c0;
+border-radius:15px;
+background:linear-gradient(145deg,#1b1130,#0b0818);
+min-width:0;
+}
+
+.market-icon{
+font-size:36px;
+margin-bottom:12px;
+}
+
+.market-name{
+font-size:13px;
+font-weight:900;
+color:#d5b5ff;
+}
+
+.market-signal{
+font-size:26px;
+font-weight:950;
+margin:15px 0 7px;
+text-shadow:0 0 14px currentColor;
+}
+
+.market-score{
+font-size:20px;
+font-weight:950;
+}
+
+.market-mode{
+font-size:10px;
+color:var(--muted);
+margin-top:5px;
+overflow-wrap:anywhere;
+}
+
+.bar{
+height:12px;
+display:flex;
+overflow:hidden;
+border-radius:20px;
+background:#30233f;
+margin:13px 0;
+}
+
+.green-bar{
+background:linear-gradient(90deg,#00c783,#22ff9a);
+transition:width .6s;
+}
+
+.red-bar{
+background:linear-gradient(90deg,#b92351,#ff3974);
+transition:width .6s;
+}
+
+.confirm-bars{
 display:grid;
 grid-template-columns:repeat(3,1fr);
-gap:6px;
+gap:7px;
 margin:12px 0;
 }
 
-.confirm-bar{
+.confirm-bars i{
 height:8px;
 border-radius:9px;
-background:#29233c;
+background:#2b2340;
 }
 
-.on{
-background:linear-gradient(
-90deg,var(--g),var(--b)
-);
+.confirm-bars i.on{
+background:linear-gradient(90deg,#22ff9a,#35d1ff);
 box-shadow:0 0 12px #22ff9a66;
 }
 
 .alert{
-border:1px solid #238c71;
-background:#0b1820;
+background:#0b1b24;
+border:1px solid #198a72;
 border-radius:12px;
-padding:12px;
+padding:13px;
 font-size:12px;
-line-height:1.6;
 margin-top:10px;
 }
 
 .alert.bad{
-background:#210a18;
-border-color:#a52d55;
-}
-
-.bar{
-display:flex;
-height:12px;
-overflow:hidden;
-border-radius:15px;
-background:#30233f;
-margin:12px 0;
-}
-
-.greenbar{
-background:var(--g);
-transition:width .5s;
-}
-
-.redbar{
-background:var(--r);
-transition:width .5s;
-}
-
-.split{
-display:flex;
-justify-content:space-between;
-font-weight:900;
+background:#251021;
+border-color:#a93261;
 }
 
 .radar{
+width:min(230px,90%);
+aspect-ratio:1;
+margin:20px auto;
 position:relative;
-width:215px;
-height:215px;
-border-radius:50%;
 overflow:hidden;
-margin:18px auto;
-border:1px solid #9266ed;
-background:radial-gradient(
-circle,#18243b,#070b18
-);
-box-shadow:0 0 30px #9855df55;
+border-radius:50%;
+border:1px solid #a16bff;
+background:radial-gradient(circle,#172038,#090b19);
+box-shadow:0 0 28px #8e50f044;
 }
 
 .radar-grid{
@@ -1511,21 +1641,22 @@ border-radius:50%;
 background:repeating-radial-gradient(
 circle,
 transparent 0,
-transparent 24px,
-#8e70c855 25px,
-transparent 26px
+transparent 27px,
+#8870c455 28px,
+transparent 29px
 );
 }
 
 .sweep{
 position:absolute;
 inset:0;
+border-radius:50%;
 background:conic-gradient(
 transparent 0deg,
 transparent 280deg,
-#9d5cff11 290deg,
-#9d5cff77 355deg,
-#d0aaff99 360deg
+#9d65ff05 285deg,
+#9d65ff66 355deg,
+#c5a5ffaa 360deg
 );
 animation:scan 4s linear infinite;
 }
@@ -1534,52 +1665,65 @@ animation:scan 4s linear infinite;
 to{transform:rotate(360deg)}
 }
 
-.core{
-position:absolute;
-inset:25%;
-border-radius:50%;
-border:1px solid #a98bea;
-background:#0c1023;
-display:flex;
-flex-direction:column;
-justify-content:center;
-align-items:center;
-}
-
-.core-number{
-font-size:29px;
-font-weight:950;
-}
-
 .dot{
 position:absolute;
 width:8px;
 height:8px;
 border-radius:50%;
-background:currentColor;
 box-shadow:0 0 12px currentColor;
 }
 
-.d1{top:23%;left:65%;color:var(--r)}
-.d2{top:70%;left:25%;color:var(--g)}
-.d3{top:75%;left:60%;color:var(--p)}
+.dot1{
+top:25%;left:65%;
+background:var(--red);
+color:var(--red);
+}
+
+.dot2{
+top:70%;left:27%;
+background:var(--green);
+color:var(--green);
+}
+
+.dot3{
+top:77%;left:60%;
+background:var(--purple);
+color:var(--purple);
+}
+
+.radar-core{
+position:absolute;
+inset:25%;
+border:1px solid #b18aff;
+border-radius:50%;
+background:#0c1021;
+display:flex;
+flex-direction:column;
+align-items:center;
+justify-content:center;
+}
+
+.radar-number{
+font-size:29px;
+font-weight:950;
+}
 
 .chart{
 width:100%;
 height:auto;
-background:#070611;
-border-radius:10px;
+background:#070610;
+border-radius:11px;
 }
 
 table{
 width:100%;
 border-collapse:collapse;
-font-size:11px;
+font-size:12px;
 }
 
 th,td{
-padding:11px 4px;
-border-bottom:1px solid #392660;
+padding:12px 4px;
+border-bottom:1px solid #392850;
 text-align:left;
 }
 
@@ -1589,35 +1733,30 @@ color:var(--muted);
 }
 
 .footer{
-text-align:center;
-font-size:10px;
+font-size:11px;
 line-height:1.8;
+text-align:center;
 color:var(--muted);
-padding:15px;
+padding:20px 8px;
 }
 
-@media(max-width:550px){
+@media(max-width:600px){
 
-.brand{font-size:20px}
-
-.direction,.score{font-size:35px}
-
-.market-name{font-size:10px}
-
-.market-signal{font-size:21px}
-
+.brand{font-size:21px}
+.direction{font-size:35px}
+.score{font-size:31px}
 .value{font-size:17px}
-
-.grid4{
-grid-template-columns:1fr 1fr;
-}
+.metric{padding:10px}
+.market-name{font-size:11px}
+.market-signal{font-size:21px}
+.market-score{font-size:18px}
+.market-icon{font-size:32px}
+.grid4{grid-template-columns:1fr 1fr}
 
 }
 
 @media(prefers-reduced-motion:reduce){
-
 .sweep{animation:none}
-
 }
 
 </style>
@@ -1633,16 +1772,15 @@ grid-template-columns:1fr 1fr;
 <div>
 
 <div class="brand">
-<span class="yellow">₿</span>
-BOT 4 PRO
+<span class="yellow">₿</span> BOT 4 PRO
 </div>
 
 <div class="small purple">
-V2.0 • KALSHI • 15 MIN
+V3.0 • DUAL MARKET
 </div>
 
 <div class="small">
-10 MARKETS • SIGNALS ONLY
+11 MARKETS • 6 RADARS
 </div>
 
 </div>
@@ -1659,13 +1797,25 @@ CONNECTING
 
 </div>
 
-<!-- MARKETS FIRST -->
+<!-- POLYMARKET ALWAYS FIRST -->
 
-<div class="card center">
+<div class="section poly-section">
 
-<div class="brand purple">
-MULTI MARKET SIGNALS
+🔵 POLYMARKET
+
+<div class="small">
+BITCOIN • 5 MINUTES
 </div>
+
+</div>
+
+<div id="poly-hero"></div>
+
+<!-- KALSHI MARKETS SECOND -->
+
+<div class="section purple">
+
+MULTI MARKET SIGNALS
 
 <div class="small">
 KALSHI • 15 MINUTES
@@ -1673,444 +1823,25 @@ KALSHI • 15 MINUTES
 
 </div>
 
-<div id="markets" class="market-grid"></div>
+<div id="market-grid" class="markets"></div>
 
-<!-- MAIN BITCOIN SIGNAL -->
+<br>
 
-<div class="card">
+<div id="kalshi-hero"></div>
 
-<div class="label">
-₿ BITCOIN • CURRENT SIGNAL
-</div>
-
-<div class="signal">
-
-<div>
-
-<div id="direction"
-class="direction yellow">—</div>
-
-<div id="locked" class="small">
-CONNECTING
-</div>
-
-</div>
-
-<div class="center">
-
-<div class="small">LIVE SUPPORT</div>
-
-<div id="support"
-class="score purple">—</div>
-
-</div>
-
-</div>
-
-<div class="grid2" style="margin-top:14px">
-
-<div class="metric">
-<div class="small">BTC LIVE PRICE</div>
-<div id="price" class="value">—</div>
-</div>
-
-<div class="metric">
-<div class="small">INITIAL SCORE</div>
-<div id="initial" class="value purple">—</div>
-</div>
-
-<div class="metric">
-<div class="small">KALSHI TARGET</div>
-<div id="target" class="value">—</div>
-</div>
-
-<div class="metric">
-<div class="small">TIME REMAINING</div>
-<div id="timer" class="value yellow">—</div>
-</div>
-
-</div>
-
-<div class="metric" style="margin-top:10px">
-
-<div class="small">
-PROGRESSIVE CONFIRMATIONS
-<b id="confirmations">—</b>
-</div>
-
-<div class="bars">
-
-<i id="bar1" class="confirm-bar"></i>
-<i id="bar2" class="confirm-bar"></i>
-<i id="bar3" class="confirm-bar"></i>
-
-</div>
-
-<div id="quality" class="small">—</div>
-
-</div>
-
-<div id="alert" class="alert">
-Connecting to Kalshi...
-</div>
-
-</div>
-
-<!-- CLOSING GUIDE -->
-
-<div class="card">
-
-<div class="label">CLOSING GUIDE</div>
-
-<div class="grid3">
-
-<div class="metric">
-
-<div class="small">PROJECTED CLOSE</div>
-
-<div id="projected" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">5M MOMENTUM</div>
-
-<div id="rate" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">MOVE TO TARGET</div>
-
-<div id="required" class="value">—</div>
-
-</div>
-
-</div>
-
-<div class="small" style="margin-top:9px">
-Linear projection, not a guaranteed closing price.
-</div>
-
-</div>
-
-<!-- LIVE MARKET -->
-
-<div class="card">
-
-<div class="label">KALSHI LIVE MARKET</div>
-
-<div class="split">
-
-<span id="market-up" class="up">UP —</span>
-
-<span id="market-down" class="down">DOWN —</span>
-
-</div>
-
-<div class="bar">
-
-<div id="green" class="greenbar"></div>
-
-<div id="red" class="redbar"></div>
-
-</div>
-
-<div class="small">
-
-Market direction:
-
-<b id="market-direction">—</b>
-
-</div>
-
-<div id="quote-source" class="small">—</div>
-
-</div>
-
-<!-- EARLY RADAR -->
-
-<div class="card">
-
-<div class="label center">
-📡 EARLY SIGNAL RADAR
-</div>
-
-<div class="radar">
-
-<div class="radar-grid"></div>
-
-<div class="sweep"></div>
-
-<i class="dot d1"></i>
-<i class="dot d2"></i>
-<i class="dot d3"></i>
-
-<div class="core">
-
-<div id="radar-score"
-class="core-number">—</div>
-
-<div id="radar-direction"
-class="small">—</div>
-
-</div>
-
-</div>
-
-<div class="grid2">
-
-<div class="metric">
-
-<div class="small">LOCKED SIGNAL</div>
-
-<div id="radar-signal" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">KALSHI DIRECTION</div>
-
-<div id="radar-market" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">DIVERGENCE</div>
-
-<div id="divergence" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">SIGNAL QUALITY</div>
-
-<div id="radar-quality" class="value">—</div>
-
-</div>
+<!-- FULL ANALYSIS -->
 
+<div class="section poly-section">
+POLYMARKET • BTC 5M ANALYSIS
 </div>
 
-</div>
-
-<!-- TECHNICAL RADAR -->
-
-<div class="card">
-
-<div class="label center">
-📡 TECHNICAL RADAR
-</div>
-
-<div class="radar">
-
-<div class="radar-grid"></div>
-<div class="sweep"></div>
-
-<i class="dot d1"></i>
-<i class="dot d2"></i>
-<i class="dot d3"></i>
-
-<div class="core">
-
-<div id="technical-score"
-class="core-number">—</div>
-
-<div id="technical-direction"
-class="small">—</div>
-
-</div>
-
-</div>
-
-<div class="grid3">
-
-<div class="metric">
-
-<div class="small">EMA 5 / 13</div>
-
-<div id="ema" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">RSI 14</div>
-
-<div id="rsi" class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">MOMENTUM</div>
-
-<div id="momentum" class="value">—</div>
-
-</div>
-
-</div>
-
-</div>
-
-<!-- BITCOIN CHART -->
-
-<div class="card">
-
-<div class="label">
-BITCOIN • LIVE CANDLESTICK CHART
-</div>
-
-<svg id="chart"
-class="chart"
-viewBox="0 0 400 190"></svg>
-
-<div id="source" class="small">—</div>
-
-</div>
-
-<!-- LAST 10 CANDLES -->
-
-<div class="card">
-
-<div class="label">LAST 10 CLOSED CANDLES</div>
-
-<div class="grid3">
-
-<div class="metric center up">
-
-<div class="small">BULLISH</div>
-
-<div id="bullish" class="value">—</div>
-
-</div>
-
-<div class="metric center down">
-
-<div class="small">BEARISH</div>
-
-<div id="bearish" class="value">—</div>
-
-</div>
-
-<div class="metric center yellow">
-
-<div class="small">DOJI</div>
-
-<div id="dojis" class="value">—</div>
-
-</div>
-
-</div>
-
-</div>
-
-<div class="card center">
-
-<div class="label">SMART DOJI DETECTOR</div>
-
-<div class="yellow"
-style="font-size:65px;line-height:1.3">✛</div>
-
-<div id="doji-name"
-class="value yellow">—</div>
-
-<div class="small">
-Based on the last closed one-minute candle.
-</div>
-
-</div>
-
-<!-- NEXT CANDLE -->
-
-<div class="card">
-
-<div class="label">NEXT INTERVAL PREVIEW</div>
-
-<div class="grid2">
-
-<div class="metric">
-
-<div class="small">PREVIEW DIRECTION</div>
-
-<div id="preview-direction"
-class="value">—</div>
-
-</div>
-
-<div class="metric">
-
-<div class="small">PREVIEW SCORE</div>
-
-<div id="preview-score"
-class="value purple">—</div>
-
-</div>
-
-</div>
-
-<div class="small" style="margin-top:10px">
-Available only when the next contract has a valid target.
-</div>
-
-</div>
-
-<!-- BTC RESULTS -->
-
-<div class="card">
-
-<div class="label">
-BITCOIN RESULTS • LAST 24 HOURS
-</div>
-
-<div class="grid4">
-
-<div class="metric center up">
-
-<div class="small">✓ WINS</div>
-
-<div id="wins" class="value">0</div>
-
-</div>
-
-<div class="metric center down">
-
-<div class="small">✕ LOSSES</div>
-
-<div id="losses" class="value">0</div>
-
-</div>
-
-<div class="metric center yellow">
-
-<div class="small">PENDING</div>
-
-<div id="pending" class="value">0</div>
-
-</div>
-
-<div class="metric center purple">
-
-<div class="small">ACCURACY</div>
-
-<div id="accuracy" class="value">—</div>
-
-</div>
-
-</div>
-
-<div class="small" style="margin-top:10px">
-Officially resolved signals:
-<b id="total">0</b>
-</div>
+<div id="poly-details"></div>
 
+<div class="section purple">
+KALSHI • BTC 15M ANALYSIS
 </div>
 
-<!-- MARKET RESULTS -->
+<div id="kalshi-details"></div>
 
 <div class="card">
 
@@ -2132,18 +1863,400 @@ ALL MARKETS • 24H RESULTS
 
 </thead>
 
-<tbody id="market-results"></tbody>
+<tbody id="all-results"></tbody>
 
 </table>
 
 </div>
 
-<!-- HISTORY -->
+<div class="footer">
+
+BOT 4 PRO V3.0 • DUAL MARKET
+
+<br>
+
+SIGNALS ONLY • NEW YORK TIME
+
+<br>
+
+Scores are experimental, not calibrated probabilities.
+
+<br>
+
+Wins and losses measure signal accuracy, not financial profit.
+
+<br>
+
+Commodity signals reflect contract sentiment.
+
+<br>
+
+Radar dots are decorative.
+
+</div>
+
+</div>
+
+<script>
+
+const el=id=>document.getElementById(id);
+
+const markets={{ markets|tojson }};
+
+let states={};
+let offset=0;
+let updating=false;
+
+function text(id,value){
+
+const node=el(id);
+
+if(node){
+
+node.textContent=value===null||value===undefined
+?"—":value;
+
+}
+
+}
+
+function pct(value){
+
+return value===null||value===undefined
+?"—":Number(value).toFixed(1)+"%";
+
+}
+
+function money(value){
+
+return value===null||value===undefined
+?"—":"$"+Number(value).toLocaleString("en-US",{
+minimumFractionDigits:2,
+maximumFractionDigits:4
+});
+
+}
+
+function cls(value){
+
+return value==="UP"?"up":
+value==="DOWN"?"down":"yellow";
+
+}
+
+function arrow(value){
+
+return value==="UP"?"▲ UP":
+value==="DOWN"?"▼ DOWN":"—";
+
+}
+
+function metric(id,label){
+
+return `
+<div class="metric">
+<div class="small">${label}</div>
+<div id="${id}" class="value">—</div>
+</div>`;
+
+}
+
+function hero(p,platform,minutes){
+
+return `
+<div class="card">
+
+<div class="label">
+₿ ${platform} • BTC ${minutes}M
+</div>
+
+<div class="grid2">
+
+<div>
+
+<div id="${p}-direction"
+class="direction yellow">—</div>
+
+<div id="${p}-lock" class="small">—</div>
+
+</div>
+
+<div class="center">
+
+<div class="small">LIVE SUPPORT</div>
+
+<div id="${p}-support"
+class="score purple">—</div>
+
+</div>
+
+</div>
+
+<br>
+
+<div class="grid2">
+
+${metric(p+"-price","BTC LIVE PRICE")}
+${metric(p+"-score","INITIAL SCORE")}
+${metric(p+"-target","PRICE TO BEAT")}
+${metric(p+"-timer","TIME REMAINING")}
+
+</div>
+
+<br>
+
+<div class="metric">
+
+<div id="${p}-confirm"
+class="small">PROGRESSIVE CONFIRMATIONS</div>
+
+<div class="confirm-bars">
+
+<i id="${p}-c1"></i>
+<i id="${p}-c2"></i>
+<i id="${p}-c3"></i>
+
+</div>
+
+<div id="${p}-quality" class="small">—</div>
+
+</div>
+
+<div id="${p}-alert" class="alert">
+Connecting...
+</div>
+
+</div>`;
+
+}
+
+function radar(p,title,labels){
+
+return `
+<div class="card">
+
+<div class="label center">📡 ${title}</div>
+
+<div class="radar">
+
+<div class="radar-grid"></div>
+<div class="sweep"></div>
+
+<i class="dot dot1"></i>
+<i class="dot dot2"></i>
+<i class="dot dot3"></i>
+
+<div class="radar-core">
+
+<div id="${p}-number"
+class="radar-number">—</div>
+
+<div id="${p}-direction"
+class="small">—</div>
+
+</div>
+
+</div>
+
+<div class="grid2">
+
+${metric(p+"-up","UP")}
+${metric(p+"-down","DOWN")}
+
+</div>
+
+<div class="bar">
+
+<div id="${p}-green" class="green-bar"></div>
+<div id="${p}-red" class="red-bar"></div>
+
+</div>
+
+<div class="grid3">
+
+${metric(p+"-a",labels[0])}
+${metric(p+"-b",labels[1])}
+${metric(p+"-c",labels[2])}
+
+</div>
+
+</div>`;
+
+}
+
+function details(p,platform){
+
+return `
+
+<div class="card">
+
+<div class="label">CLOSING GUIDE</div>
+
+<div class="grid3">
+
+${metric(p+"-projected","PROJECTED CLOSE")}
+${metric(p+"-momentum","5M MOMENTUM")}
+${metric(p+"-move","MOVE TO TARGET")}
+
+</div>
+
+<div class="small">
+Linear estimate, not a guaranteed closing price.
+</div>
+
+</div>
+
+<div class="card">
+
+<div class="label">${platform} LIVE MARKET</div>
+
+<div class="grid2">
+
+<div id="${p}-market-up"
+class="value up">—</div>
+
+<div id="${p}-market-down"
+class="value down"
+style="text-align:right">—</div>
+
+</div>
+
+<div class="bar">
+
+<div id="${p}-market-green"
+class="green-bar"></div>
+
+<div id="${p}-market-red"
+class="red-bar"></div>
+
+</div>
+
+<div id="${p}-market-source"
+class="small">—</div>
+
+</div>
+
+${radar(
+p+"-t",
+"TECHNICAL RADAR",
+["EMA 5 / 13","RSI 14","MOMENTUM"]
+)}
+
+${radar(
+p+"-p",
+"PRESSURE RADAR",
+["ACCELERATION","VOLUME RATIO","STRENGTH"]
+)}
+
+${radar(
+p+"-m",
+"MARKET SENTIMENT RADAR",
+["LOCKED SIGNAL","DIVERGENCE","STRENGTH"]
+)}
+
+<div class="card">
+
+<div class="label">COMBINED ANALYSIS</div>
+
+<div class="grid2">
+
+${metric(p+"-combined-up","UP")}
+${metric(p+"-combined-down","DOWN")}
+
+</div>
+
+<div class="bar">
+
+<div id="${p}-combined-green"
+class="green-bar"></div>
+
+<div id="${p}-combined-red"
+class="red-bar"></div>
+
+</div>
+
+</div>
 
 <div class="card">
 
 <div class="label">
-BITCOIN • LAST 10 SIGNALS
+BITCOIN • LIVE CANDLESTICK CHART
+</div>
+
+<svg id="${p}-chart"
+class="chart"
+viewBox="0 0 400 190"></svg>
+
+<div id="${p}-source" class="small">—</div>
+
+</div>
+
+<div class="card">
+
+<div class="label">LAST 10 CLOSED CANDLES</div>
+
+<div class="grid3 center">
+
+${metric(p+"-bull","BULLISH")}
+${metric(p+"-bear","BEARISH")}
+${metric(p+"-dojis","DOJI")}
+
+</div>
+
+</div>
+
+<div class="card center">
+
+<div class="label">SMART DOJI DETECTOR</div>
+
+<svg id="${p}-doji-icon"
+width="100" height="100"
+viewBox="0 0 100 100"></svg>
+
+<div id="${p}-doji-name"
+class="value yellow">—</div>
+
+<div class="small">
+Based on the last closed one-minute candle.
+</div>
+
+<br>
+
+<div class="grid3">
+
+${metric(p+"-body","BODY")}
+${metric(p+"-upper","UPPER WICK")}
+${metric(p+"-lower","LOWER WICK")}
+
+</div>
+
+</div>
+
+<div class="card">
+
+<div class="label">
+${platform} • LAST 24 HOURS
+</div>
+
+<div class="grid2 center">
+
+${metric(p+"-wins","✓ WINS")}
+${metric(p+"-losses","× LOSSES")}
+${metric(p+"-pending","PENDING")}
+${metric(p+"-accuracy","ACCURACY")}
+
+</div>
+
+<br>
+
+<div id="${p}-total" class="small">—</div>
+
+</div>
+
+<div class="card">
+
+<div class="label">
+${platform} • LAST 10 SIGNALS
 </div>
 
 <table>
@@ -2159,217 +2272,106 @@ BITCOIN • LAST 10 SIGNALS
 
 </thead>
 
-<tbody id="history"></tbody>
+<tbody id="${p}-history"></tbody>
 
 </table>
 
-</div>
-
-<div class="footer">
-
-BOT 4 PRO V2.0 • KALSHI 15M
-
-<br>
-
-SIGNALS ONLY
-
-<br>
-
-Scores are experimental, not calibrated probabilities.
-
-<br>
-
-Commodity signals reflect market sentiment.
-
-<br>
-
-Radar dots and the Doji icon are decorative.
-
-<br>
-
-NEW YORK TIME
-
-</div>
-
-</div>
-
-<script>
-
-const el=id=>document.getElementById(id);
-
-const markets={{ markets|tojson }};
-
-let states={};
-let offset=0;
-let busy=false;
-
-function text(id,value){
-
-const node=el(id);
-
-if(node){
-
-node.textContent=value??"—";
+</div>`;
 
 }
 
-}
-
-function pct(value){
-
-return value==null
-?"—"
-:Number(value).toFixed(1)+"%";
-
-}
-
-function money(value){
-
-return value==null
-?"—"
-:"$"+Number(value).toLocaleString(
-"en-US",
-{
-minimumFractionDigits:2,
-maximumFractionDigits:2
-}
+el("poly-hero").innerHTML=hero(
+"poly","POLYMARKET",5
 );
 
-}
-
-function tone(value){
-
-return value==="UP"||value==="BULLISH"
-?"up"
-:value==="DOWN"||value==="BEARISH"
-?"down"
-:"yellow";
-
-}
-
-function color(id,value){
-
-const node=el(id);
-
-if(node){
-
-node.style.color=
-
-tone(value)==="up"?"#22ff9a":
-
-tone(value)==="down"?"#ff3f78":
-
-"#ffd65a";
-
-}
-
-}
-
-function directionText(value){
-
-return value==="UP"?"▲ UP":
-
-value==="DOWN"?"▼ DOWN":"—";
-
-}
-
-function fresh(s){
-
-const now=(Date.now()+offset)/1000;
-
-return !!(
-s&&s.updated&&s.end
-&&now-s.updated<60
-&&now<s.end
+el("kalshi-hero").innerHTML=hero(
+"kalshi","KALSHI",15
 );
 
-}
-
-function timer(end){
-
-if(!end)return "—:—";
-
-const seconds=Math.max(
-0,
-Math.ceil(end-(Date.now()+offset)/1000)
+el("poly-details").innerHTML=details(
+"poly","POLYMARKET"
 );
 
-return String(Math.floor(seconds/60))
-.padStart(2,"0")
-+":"
-+String(seconds%60).padStart(2,"0");
+el("kalshi-details").innerHTML=details(
+"kalshi","KALSHI"
+);
 
-}
+el("market-grid").innerHTML=markets.map(
+([symbol,name,icon])=>`
 
-el("markets").innerHTML=markets.map(
-([asset,name,icon])=>`
+<div class="market-card">
 
-<div class="market">
-
-<div class="icon">${icon}</div>
+<div class="market-icon">${icon}</div>
 
 <div class="market-name">${name}</div>
 
-<div class="small">${asset} • 15M</div>
+<div class="small">${symbol} • 15M</div>
 
-<div id="signal-${asset}"
+<div id="mini-${symbol}"
 class="market-signal yellow">—</div>
 
-<div id="score-${asset}"
-class="market-score">—</div>
+<div id="score-${symbol}"
+class="market-score purple">—</div>
 
-<div id="timer-${asset}"
+<div id="timer-${symbol}"
 class="small">—:—</div>
 
-<div id="status-${asset}"
-class="small">CONNECTING</div>
+<div id="mode-${symbol}"
+class="market-mode">CONNECTING</div>
 
 </div>
 
 `).join("");
 
-function renderMarkets(){
+function fresh(s){
 
-for(const [asset] of markets){
+const now=(Date.now()+offset)/1000;
 
-const s=states[asset]||{};
-
-const active=fresh(s);
-
-const d=active?s.direction:null;
-
-text("signal-"+asset,directionText(d));
-
-color("signal-"+asset,d);
-
-text(
-"score-"+asset,
-active?pct(s.support):"—"
-);
-
-color("score-"+asset,d);
-
-text(
-"timer-"+asset,
-active?timer(s.end):"—:—"
-);
-
-text(
-"status-"+asset,
-active&&s.locked
-?(s.status==="MARKET SENTIMENT"
-?"QUOTE SIGNAL"
-:"🔒 LOCKED")
-:(s.status||"CONNECTING")
+return Boolean(
+s && s.updated &&
+now-s.updated<90 &&
+now<s.end
 );
 
 }
 
+function setValue(id,value,color){
+
+text(id,value);
+
+if(el(id)){
+el(id).className="value "+color;
 }
 
-function chart(rows){
+}
 
-const svg=el("chart");
+function renderRadar(p,data,extras){
+
+const d=data?.direction;
+
+text(p+"-number",
+data?pct(Math.max(data.up,data.down)):"—");
+
+el(p+"-number").className=
+"radar-number "+cls(d);
+
+text(p+"-direction",d);
+
+setValue(p+"-up",pct(data?.up),"up");
+setValue(p+"-down",pct(data?.down),"down");
+
+el(p+"-green").style.width=(data?.up??0)+"%";
+el(p+"-red").style.width=(data?.down??0)+"%";
+
+text(p+"-a",extras[0]);
+text(p+"-b",extras[1]);
+text(p+"-c",extras[2]);
+
+}
+
+function chart(id,rows){
+
+const svg=el(id);
 
 if(!rows||!rows.length){
 
@@ -2380,13 +2382,12 @@ return;
 
 }
 
-const high=Math.max(...rows.map(x=>x.high));
+const high=Math.max(...rows.map(r=>r.high));
+const low=Math.min(...rows.map(r=>r.low));
 
-const low=Math.min(...rows.map(x=>x.low));
+const spread=Math.max(high-low,.000001);
 
-const range=Math.max(high-low,.01);
-
-const y=p=>10+(high-p)/range*145;
+const y=p=>10+(high-p)/spread*145;
 
 const step=330/rows.length;
 
@@ -2397,16 +2398,13 @@ for(let i=0;i<5;i++){
 const yy=10+i*36.25;
 
 html+=`
-
 <line x1="0" y1="${yy}"
 x2="330" y2="${yy}"
-stroke="#392660" stroke-width=".6"/>
+stroke="#38294e" stroke-width=".7"/>
 
 <text x="335" y="${yy+4}"
-font-size="8" fill="#aaa">
-
-${(high-i*range/4).toFixed(0)}
-
+font-size="9" fill="#aaa">
+${(high-i*spread/4).toFixed(0)}
 </text>`;
 
 }
@@ -2415,30 +2413,26 @@ rows.forEach((r,i)=>{
 
 const x=i*step+step/2;
 
-const spread=r.high-r.low;
+const range=r.high-r.low;
 
-const body=Math.abs(r.close-r.open);
+const doji=range<=0||
+Math.abs(r.close-r.open)/range<=.12;
 
-const doji=spread<=0||body/spread<=.10;
-
-const c=doji?"#ffd65a":
-
-r.close>=r.open?"#22ff9a":"#ff3f78";
+const color=doji?"#ffd45c":
+r.close>r.open?"#22ff9a":"#ff3974";
 
 html+=`
 
 <line x1="${x}" y1="${y(r.high)}"
 x2="${x}" y2="${y(r.low)}"
-stroke="${c}"/>
+stroke="${color}"/>
 
-<rect x="${x-step*.3}"
+<rect x="${x-step*.32}"
 y="${Math.min(y(r.open),y(r.close))}"
-width="${step*.6}"
-height="${Math.max(
-1.5,
-Math.abs(y(r.open)-y(r.close))
-)}"
-fill="${c}" rx="1"/>`;
+width="${step*.64}"
+height="${Math.max(1.5,
+Math.abs(y(r.open)-y(r.close)))}"
+fill="${color}" rx="1"/>`;
 
 if(i%10===0){
 
@@ -2450,12 +2444,9 @@ timeZone:"America/New_York"
 });
 
 html+=`
-
 <text x="${x}" y="180"
 font-size="8" fill="#aaa">
-
 ${hour}
-
 </text>`;
 
 }
@@ -2466,188 +2457,72 @@ svg.innerHTML=html;
 
 }
 
-function renderBTC(){
+function drawDoji(p,d){
 
-const raw=states.BTC||{};
+const svg=el(p+"-doji-icon");
 
-const s=fresh(raw)?raw:{};
+if(!d||d.body==null){
 
-const d=s.direction;
-
-text("direction",directionText(d));
-
-color("direction",d);
-
-text("support",pct(s.support));
-
-color("support",d);
-
-text(
-"locked",
-s.locked?"🔒 SIGNAL LOCKED":"UPDATING MARKET"
-);
-
-text("price",money(s.price));
-
-text("initial",pct(s.score));
-
-text("target",money(s.target));
-
-text("timer",timer(s.end));
-
-text(
-"confirmations",
-s.confirmations==null
-?"—"
-:s.confirmations+"/3"
-);
-
-for(let i=1;i<=3;i++){
-
-el("bar"+i).className=
-
-"confirm-bar "+
-(s.confirmations>=i?"on":"");
+svg.innerHTML="";
+return;
 
 }
 
-text("quality",s.quality);
+const top=10;
+const height=80;
 
-const message=s.locked
+const bodyTop=top+height*d.upper/100;
 
-?(s.divergence
-
-?"⚠ MARKET DIVERGENCE — Locked signal remains unchanged."
-
-:s.live
-
-?"✓ SIGNAL ACTIVE — Live market analysis."
-
-:"Locked signal • Partial data.")
-
-:(raw.status||"Connecting to market...");
-
-text("alert",message);
-
-el("alert").className=
-
-s.divergence?"alert bad":"alert";
-
-text("projected",money(s.projected));
-
-text("rate",pct(s.rate));
-
-text("required",pct(s.required));
-
-text("market-up","UP "+pct(s.market_up));
-
-text("market-down","DOWN "+pct(s.market_down));
-
-el("green").style.width=
-
-(s.market_up??0)+"%";
-
-el("red").style.width=
-
-(s.market_down??0)+"%";
-
-text("market-direction",s.market_direction);
-
-color("market-direction",s.market_direction);
-
-text("quote-source",s.quote_source);
-
-text("radar-score",pct(s.support));
-
-color("radar-score",d);
-
-text("radar-direction",d);
-
-text("radar-signal",d);
-
-color("radar-signal",d);
-
-text("radar-market",s.market_direction);
-
-color("radar-market",s.market_direction);
-
-text(
-"divergence",
-s.locked
-?(s.divergence?"ACTIVE":"NONE")
-:"—"
+const bodyHeight=Math.max(
+2,height*d.body/100
 );
 
-text("radar-quality",s.quality);
+const color=d.color==="up"?"#22ff9a":
+d.color==="down"?"#ff3974":
+d.color==="muted"?"#aaa2c7":"#ffd45c";
 
-const t=s.technical;
+svg.innerHTML=`
 
-const td=t
+<line x1="50" y1="10"
+x2="50" y2="90"
+stroke="${color}" stroke-width="4"/>
 
-?(t.up>50?"UP":t.up<50?"DOWN":"NEUTRAL")
-
-:null;
-
-text(
-"technical-score",
-t?pct(Math.max(t.up,t.down)):"—"
-);
-
-color("technical-score",td);
-
-text("technical-direction",td);
-
-text("ema",t?.ema);
-
-color("ema",t?.ema);
-
-text("rsi",t?.rsi);
-
-text("momentum",pct(t?.momentum));
-
-text("source",
-(s.source||"NO DATA")+" • CLOSED 1M CANDLES");
-
-chart(s.candles);
-
-const c=s.candle_summary;
-
-text("bullish",c?.bullish);
-
-text("bearish",c?.bearish);
-
-text("dojis",c?.doji);
-
-text("doji-name",c?.name);
-
-text(
-"preview-direction",
-directionText(s.preview?.direction)
-);
-
-color(
-"preview-direction",
-s.preview?.direction
-);
-
-text(
-"preview-score",
-pct(s.preview?.score)
-);
+<rect x="35" y="${bodyTop}"
+width="30" height="${bodyHeight}"
+fill="${color}" rx="1"/>`;
 
 }
 
-function addRow(tbody,values,classes={}){
+function history(id,rows){
+
+const tbody=el(id);
+
+tbody.replaceChildren();
+
+for(const row of rows||[]){
 
 const tr=document.createElement("tr");
 
-values.forEach((value,index)=>{
+[
+row.hour,
+row.direction,
+pct(row.score),
+row.result
+
+].forEach((value,i)=>{
 
 const td=document.createElement("td");
 
-td.textContent=value??"—";
+td.textContent=value;
 
-td.className=classes[index]||"";
+if(i===1)td.className=cls(row.direction);
+
+if(i===3){
+
+td.className=row.result==="WIN"?"up":
+row.result==="LOSS"?"down":"yellow";
+
+}
 
 tr.appendChild(td);
 
@@ -2657,84 +2532,278 @@ tbody.appendChild(tr);
 
 }
 
-function renderStats(all){
-
-const s=all?.BTC||{};
-
-text("wins",s.wins??0);
-
-text("losses",s.losses??0);
-
-text("pending",s.pending??0);
-
-text("accuracy",pct(s.accuracy));
-
-text("total",s.total??0);
-
-const history=el("history");
-
-history.replaceChildren();
-
-for(const row of s.history||[]){
-
-addRow(
-
-history,
-
-[
-row.hour,
-row.direction,
-pct(row.score),
-row.result
-],
-
-{
-
-1:tone(row.direction),
-
-3:row.result==="WIN"?"up":
-
-row.result==="LOSS"?"down":"yellow"
-
 }
 
+function renderPanel(p,state,stats){
+
+const active=fresh(state);
+
+const s=active?state:{};
+
+const d=s.direction;
+
+text(p+"-direction",arrow(d));
+
+el(p+"-direction").className=
+"direction "+cls(d);
+
+text(p+"-lock",
+s.locked?"🔒 SIGNAL LOCKED":
+"AWAITING VALID DATA");
+
+text(p+"-support",pct(s.support));
+
+el(p+"-support").className=
+"score "+(
+s.support==null?"purple":
+s.support>=50?"up":"down"
 );
 
+setValue(p+"-price",money(s.price),"");
+setValue(p+"-score",pct(s.score),"purple");
+setValue(p+"-target",money(s.target),"");
+
+const conf=s.confirmations;
+
+text(p+"-confirm",
+"PROGRESSIVE CONFIRMATIONS "+
+(conf==null?"—":conf+"/3"));
+
+for(let i=1;i<=3;i++){
+
+el(p+"-c"+i).className=
+conf!=null&&conf>=i?"on":"";
+
 }
 
-const tbody=el("market-results");
+text(p+"-quality",
+conf===3?"STRONG":
+conf===2?"MODERATE":
+conf==null?"—":"WEAK");
+
+text(p+"-alert",
+s.divergence
+?"⚠ MARKET DIVERGENCE — Signal remains locked."
+:s.live&&s.locked
+?"✓ SIGNAL ACTIVE — Live market analysis."
+:"Market data unavailable or updating.");
+
+el(p+"-alert").className=
+s.divergence?"alert bad":"alert";
+
+text(p+"-projected",money(s.projected));
+text(p+"-momentum",pct(s.technical?.momentum));
+text(p+"-move",pct(s.move));
+
+const m=s.market;
+
+text(p+"-market-up","UP "+pct(m?.up));
+text(p+"-market-down","DOWN "+pct(m?.down));
+
+el(p+"-market-green").style.width=(m?.up??0)+"%";
+el(p+"-market-red").style.width=(m?.down??0)+"%";
+
+text(p+"-market-source",
+m?"Market direction: "+m.direction+
+" • "+m.source:"—");
+
+const t=s.technical;
+const pr=s.pressure;
+
+renderRadar(p+"-t",t,[
+t?.ema,
+t?.rsi,
+pct(t?.momentum)
+]);
+
+renderRadar(p+"-p",pr,[
+pr?.acceleration,
+pr?.volume!=null?pr.volume+"x":"—",
+pr?.strength
+]);
+
+renderRadar(p+"-m",m,[
+d,
+m&&d?(s.divergence?"ACTIVE":"NONE"):"—",
+m?.strength
+]);
+
+const a=s.analysis;
+
+setValue(p+"-combined-up",pct(a?.up),"up");
+setValue(p+"-combined-down",pct(a?.down),"down");
+
+el(p+"-combined-green").style.width=(a?.up??0)+"%";
+el(p+"-combined-red").style.width=(a?.down??0)+"%";
+
+chart(p+"-chart",s.candles);
+
+text(p+"-source",
+s.source?s.source+" • CLOSED 1M CANDLES":"—");
+
+setValue(p+"-bull",s.counts?.bullish,"up");
+setValue(p+"-bear",s.counts?.bearish,"down");
+setValue(p+"-dojis",s.counts?.doji,"yellow");
+
+const dj=s.doji;
+
+setValue(p+"-doji-name",dj?.name,dj?.color||"yellow");
+
+drawDoji(p,dj);
+
+text(p+"-body",pct(dj?.body));
+text(p+"-upper",pct(dj?.upper));
+text(p+"-lower",pct(dj?.lower));
+
+setValue(p+"-wins",stats?.wins??0,"up");
+setValue(p+"-losses",stats?.losses??0,"down");
+setValue(p+"-pending",stats?.pending??0,"yellow");
+setValue(p+"-accuracy",pct(stats?.accuracy),"purple");
+
+text(p+"-total",
+"Officially resolved signals: "+(stats?.total??0));
+
+history(p+"-history",stats?.recent);
+
+}
+
+function renderMarkets(){
+
+for(const [symbol,name,icon] of markets){
+
+const s=states[symbol]||{};
+
+const active=fresh(s);
+
+const d=active?s.direction:null;
+
+text("mini-"+symbol,arrow(d));
+
+el("mini-"+symbol).className=
+"market-signal "+cls(d);
+
+text("score-"+symbol,
+active?pct(s.support??s.score):"—");
+
+el("score-"+symbol).className=
+"market-score "+(
+active&&s.support!=null&&s.support<50
+?"down":cls(d)
+);
+
+text("mode-"+symbol,
+active&&s.locked
+?"🔒 LOCKED"
+:s.mode||"CONNECTING");
+
+}
+
+}
+
+function renderResults(all){
+
+const tbody=el("all-results");
 
 tbody.replaceChildren();
 
-for(const [asset,name] of markets){
+const entries=[
+["POLY","Polymarket BTC 5M"],
+...markets.map(([symbol,name])=>[symbol,name])
+];
 
-const item=all?.[asset]||{};
+for(const [symbol,name] of entries){
 
-addRow(
+const s=all[symbol]||{};
 
-tbody,
+const tr=document.createElement("tr");
 
 [
 name,
-item.wins??0,
-item.losses??0,
-item.pending??0,
-pct(item.accuracy)
-],
+s.wins??0,
+s.losses??0,
+s.pending??0,
+pct(s.accuracy)
 
-{1:"up",2:"down",3:"yellow",4:"purple"}
+].forEach((value,i)=>{
 
+const td=document.createElement("td");
+
+td.textContent=value;
+
+td.className=[
+"",
+"up",
+"down",
+"yellow",
+"purple"
+][i];
+
+tr.appendChild(td);
+
+});
+
+tbody.appendChild(tr);
+
+}
+
+}
+
+function timer(end){
+
+if(!end)return "—:—";
+
+const seconds=Math.max(
+0,
+Math.ceil((end*1000-Date.now()-offset)/1000)
 );
 
+return String(Math.floor(seconds/60))
+.padStart(2,"0")+":"+
+String(seconds%60).padStart(2,"0");
+
+}
+
+function countdown(){
+
+text("poly-timer",timer(states.POLY?.end));
+text("kalshi-timer",timer(states.BTC?.end));
+
+for(const [symbol] of markets){
+
+text("timer-"+symbol,timer(states[symbol]?.end));
+
+if(!fresh(states[symbol])){
+
+text("mini-"+symbol,"—");
+text("score-"+symbol,"—");
+
 }
 
 }
 
-async function refresh(){
+for(const [p,key] of [
+["poly","POLY"],
+["kalshi","BTC"]
+]){
 
-if(busy)return;
+if(!fresh(states[key])){
 
-busy=true;
+text(p+"-direction","—");
+text(p+"-support","—");
+text(p+"-score","—");
+text(p+"-lock","UPDATING MARKET");
+
+}
+
+}
+
+}
+
+async function update(){
+
+if(updating)return;
+
+updating=true;
 
 try{
 
@@ -2747,77 +2816,63 @@ if(!response.ok)throw Error("API");
 
 const data=await response.json();
 
-states=data.states||{};
-
 offset=data.server_time*1000-Date.now();
 
-text("clock",data.ny+" ET");
+states=data.states||{};
 
 const live=Object.values(states)
 .some(s=>fresh(s)&&s.live);
 
-text(
-"connection",
-live?"● LIVE":"● UPDATING"
-);
+text("connection",
+live?"● LIVE":"● CONNECTING");
 
 el("connection").className=
-
 live?"up":"yellow";
+
+text("clock",data.ny+" ET");
+
+renderPanel(
+"poly",
+states.POLY||{},
+data.results.POLY
+);
 
 renderMarkets();
 
-renderBTC();
+renderPanel(
+"kalshi",
+states.BTC||{},
+data.results.BTC
+);
 
-renderStats(data.statistics);
+renderResults(data.results);
 
-}catch(e){
+countdown();
+
+}catch(error){
 
 text("connection","● CONNECTION LOST");
 
 el("connection").className="yellow";
 
+console.error(error);
+
 }finally{
 
-busy=false;
+updating=false;
 
 }
 
 }
 
-function tick(){
+update();
 
-renderMarkets();
-
-text(
-"timer",
-fresh(states.BTC)
-?timer(states.BTC.end)
-:"—:—"
-);
-
-if(!fresh(states.BTC)){
-
-text("direction","—");
-
-text("support","—");
-
-text("locked","UPDATING MARKET");
-
-}
-
-}
-
-refresh();
-
-setInterval(refresh,5000);
-
-setInterval(tick,1000);
+setInterval(update,5000);
+setInterval(countdown,1000);
 
 </script>
 
 </body>
-
 </html>
 """
 
@@ -2844,28 +2899,24 @@ def home():
 @app.route("/api/state")
 def state_api():
 
-    with LOCK:
-
+    with STATE_LOCK:
         states = dict(STATES)
 
-    response = jsonify({
+    results = {
+        "POLY": statistics("POLYMARKET", "BTC")
+    }
 
-        "states": states,
+    for asset, name, icon in MARKETS:
 
-        "statistics": {
-
-            asset:stats(asset)
-
-            for asset,name,icon in MARKETS
-
-        },
-
-        "server_time": int(time.time()),
-
-        "ny": datetime.now(NY).strftime(
-            "%I:%M:%S %p"
+        results[asset] = statistics(
+            "KALSHI", asset
         )
 
+    response = jsonify({
+        "states": states,
+        "results": results,
+        "server_time": int(time.time()),
+        "ny": datetime.now(NY).strftime("%I:%M:%S %p")
     })
 
     response.headers["Cache-Control"] = "no-store"
@@ -2873,51 +2924,33 @@ def state_api():
     return response
 
 
-@app.route("/api/series")
-def series_api():
+@app.route("/api/markets")
+def markets_api():
 
-    return jsonify({
-
-        asset:discover_series(asset)
-
-        for asset,name,icon in MARKETS
-
-    })
+    with STATE_LOCK:
+        return jsonify(dict(STATES))
 
 
 @app.route("/health")
 def health():
 
-    with LOCK:
+    with STATE_LOCK:
 
-        states = dict(STATES)
-
-    return jsonify({
-
-        "status":"ok",
-
-        "service":"BOT-4-PRO-V2",
-
-        "workers_started":STARTED,
-
-        "database":os.path.exists(DB),
-
-        "markets":{
-
-            key:{
-
-                "status":value.get("status"),
-
-                "updated":value.get("updated"),
-
-                "live":value.get("live",False)
-
+        markets = {
+            key: {
+                "live": value.get("live"),
+                "ticker": value.get("ticker"),
+                "updated": value.get("updated")
             }
-
-            for key,value in states.items()
-
+            for key, value in STATES.items()
         }
 
+    return jsonify({
+        "status": "ok",
+        "service": "BOT-4-PRO-V3-DUAL",
+        "workers_started": STARTED,
+        "database": os.path.exists(DB),
+        "markets": markets
     })
 
 
@@ -2926,13 +2959,8 @@ if __name__ == "__main__":
     start_workers()
 
     app.run(
-
         host="0.0.0.0",
-
-        port=int(os.getenv("PORT",10000)),
-
-        use_reloader=False,
-
-        threaded=True
-
+        port=int(os.getenv("PORT", 10000)),
+        threaded=True,
+        use_reloader=False
     )
